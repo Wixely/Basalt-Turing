@@ -24,6 +24,24 @@ inline int drafts_ahead(int T, int most) {
     return std::clamp(std::max(T, 2), 1, most - 1);
 }
 
+// A run of fully accepted neural drafts can signal a shift from prose to a list
+// before the request's cumulative acceptance rate catches up.
+struct TuringDraftRecovery {
+    int consecutive = 0;
+
+    bool observe(int offered, int accepted) {
+        constexpr int retry_after = 4;
+        consecutive = offered >= 2 && accepted == offered ? std::min(retry_after, consecutive + 1) : 0;
+        return consecutive == retry_after;
+    }
+};
+
+// Keep a periodic retry even when no streak forms.
+inline int turing_draft_count(int want, int max_window, int64_t offered, int64_t accepted, int64_t windows) {
+    if (want != 3 || max_window != 4 || offered < 4 || windows % 16 == 0) return want;
+    return accepted < offered - offered / 5 ? 2 : want;
+}
+
 /// The most rows each active slot's window may take in a batch of `cap` rows. joint[i][k] is the chance slot i's drafts
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
 /// row goes to the slot whose next draft is likeliest kept (the earlier slot on a tie), and rows no draft wants go round

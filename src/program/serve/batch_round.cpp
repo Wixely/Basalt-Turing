@@ -307,6 +307,14 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+#if BASALT_CUDA_CC == 75
+    const bool eligible = lone_round && w.want == 3 && s.max_window() == 4 &&
+                          (slot_sampling[(size_t) b].greedy || slot_sampling[(size_t) b].temperature <= 0.0f);
+    const bool neural = eligible && !w.from_sfx && !w.from_grammar;
+    const bool retry = sl.draft_recovery.observe(neural ? T - 1 : 0, emit_a);
+    if (eligible && !retry)
+        w.want = turing_draft_count(w.want, s.max_window(), sl.drafts_offered, sl.drafts_accepted, sl.windows);
+#endif
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);

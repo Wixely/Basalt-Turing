@@ -4,6 +4,7 @@
 // before those that land in RAM (the start's bar says which), and a failure or a cancel reported.  The host cases need no GPU.
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/load_progress.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -786,6 +787,8 @@ void cards_first(const TestFile& f) {
     const std::string after = path + ".after";   // let go of the file before reading it (Windows)
     check(std::freopen(after.c_str(), "w", stderr) != nullptr, "cards first: release the bar");
     check(ok, "cards first: run");
+    if (kCudaCC == 75 && basalt::platform::available_memory() > 2 * kLen)
+        check(!loader.unbuffered(), "Turing start reads the small model through the file cache");
     std::vector<uint8_t> back(kLen);
     check(cudaMemcpy(back.data(), d, kLen, cudaMemcpyDeviceToHost) == cudaSuccess &&
               std::memcmp(back.data(), f.bytes.data() + card.off, kLen) == 0 && std::memcmp(h, f.bytes.data() + ram.off, kLen) == 0,

@@ -4,6 +4,8 @@
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
 // kernels are Basalt's own.
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/half_mma.cuh"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -303,9 +305,7 @@ struct RowsArgs {
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    half_mma::f32(d, a[0], a[1], a[2], a[3], b0, b1);
 }
 
 // One tile's A fragment from lane l's eight states: lane l's eight steps are outputs l / 4 (steps 0..3) and l / 4 + 8 (steps 4..7) against
@@ -441,11 +441,11 @@ __global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
 }
 
 // One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
-// shared memory at once, a row's 129 floats apart so a warp's lanes, which take neighbouring rows, fall in different
-// banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
+// shared memory at once. A padded row stride avoids bank conflicts where the shared-memory limit permits it.
+// Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
 // inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
 // with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
-constexpr int kDqRow = kHad + 1;
+constexpr int kDqRow = kHad + (core::kCudaCC == 75 ? 0 : 1);
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows

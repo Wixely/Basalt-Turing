@@ -6,13 +6,11 @@
 //
 //   gqa_decode_attn   a decode window (T <= 8): cells split in chunks over the grid, fp32 dot products, the chunks'
 //                     partial softmax sums merged by a second kernel.  A row's output does not depend on T.
-//   gqa_prompt_attn   a prompt chunk.  An int8 cache: blocks of 128 positions (64 for narrow launches) of one query
-//                     head, a warp per 16 positions for the whole sweep; 64-cell K/V tiles as raw codes, QK^T on int8
-//                     tensor cores (q rounded to int8 per 64 values), V decoded to fp16 in registers, P V on fp16
-//                     tensor cores summed in fp16 per tile; with split scratch, the cells of a launch whose blocks
-//                     would leave SMs idle split over more blocks and merged.  An fp16 cache: blocks of 96 rows
-//                     (positions x the KV group's query heads), QK^T on fp16 tensor cores with fp32 accumulation, P V
-//                     summed in fp16 per 32-cell tile.  Online softmax and the output in fp32.
+//   gqa_prompt_attn   a prompt chunk.  The compiled backend uses grouped query/head tiles on fp16 tensor cores, or
+//                     per-head tiles with int8 QK and quantized probabilities for PV.  The grouped stage accepts fp16
+//                     cells or int8 cells dequantized to fp16, with fp32 QK accumulation and fp16 PV sums per 32 cells.
+//                     The int8 stage rounds queries per 64 values and can split keys when given scratch space.
+//                     Both stages keep online softmax and the output in fp32.
 #pragma once
 
 #include "basalt/kernels/kv_k8v5.cuh"
@@ -144,7 +142,9 @@ void gqa_prompt_plan_device(int device);
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream);
 /// Scratch floats gqa_prompt_attn needs to split a T-row chunk's cells `splits` ways (an int8 cache).
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits);
-/// `split_scratch` (optional, `split_floats` floats): lets an int8-cache launch split its cells over more blocks.
+/// Workspace for the compiled quantized prompt stage: key splits or a transient decoded cache, up to `cells` cells.
+size_t gqa_prompt_workspace_floats(int64_t T, int n_head, int n_kv, int64_t cells, int splits);
+/// Quantized callers supply `gqa_prompt_workspace_floats` floats; an fp16 cache needs no workspace.
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8 = {}, float* split_scratch = nullptr,
                      size_t split_floats = 0, KvFar far_kv = {});

@@ -10,7 +10,8 @@
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
 // Resident: prints "VIDEO on|off ..." (whether it reads video, video.hpp) and "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path> [max_tokens=N]
+//                                    ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
 //   ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]
 //                                    ->  "OK <groups> <nx> <ny> <ms> <time,time,...>"  or  "ERR <message>"
 //   QUIT
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -46,9 +48,22 @@ using namespace basalt::vision;
 
 // "ENC <image> <out>": paths may contain spaces, so the image path ends at the last " " before the output path;
 // the server always writes paths without spaces, but a user calling the tool by hand might not
-bool parse_enc(const std::string& line, std::string& img, std::string& out) {
+bool parse_enc(const std::string& line, std::string& img, std::string& out, int& max_tokens) {
     if (line.rfind("ENC ", 0) != 0) return false;
-    const std::string rest = line.substr(4);
+    std::string rest = line.substr(4);
+    max_tokens = 0;
+    const size_t tail = rest.rfind(' ');
+    if (tail != std::string::npos && rest.compare(tail + 1, 11, "max_tokens=") == 0) {
+        const std::string value = rest.substr(tail + 12);
+        if (value.empty() || !std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            return false;
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(value.c_str(), &end, 10);
+        if (!end || *end || errno == ERANGE || parsed <= 0 || parsed > INT_MAX) return false;
+        max_tokens = (int) parsed;
+        rest.resize(tail);
+    }
     const size_t sp = rest.rfind(' ');
     if (sp == std::string::npos || sp == 0) return false;
     img = rest.substr(0, sp);
@@ -59,7 +74,7 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
 const char* const kUsage =
     "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]\n"
     "  reads the projector in place from the model file's vision/mmproj section;\n"
-    "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
+    "  reads \"ENC <image> <output> [max_tokens=N]\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
     "  --gpu runs the encoder on the GPU, else on the CPU\n";
 
@@ -198,7 +213,13 @@ int main(int argc, char** argv) {
             continue;
         }
         std::string img_path, out_path;
-        if (!parse_enc(line, img_path, out_path)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        int image_max_tokens = 0;
+        if (!parse_enc(line, img_path, out_path, image_max_tokens) ||
+            (image_max_tokens && (image_max_tokens < geo.min_tokens || image_max_tokens > geo.max_tokens))) {
+            std::printf("ERR expected: ENC <image> <output> [max_tokens=N within startup limit]\n");
+            std::fflush(stdout);
+            continue;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         std::ifstream f(img_path, std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -210,10 +231,12 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        const Size sz = fit_size(img.w, img.h, geo);
+        Geometry request_geo = geo;
+        if (image_max_tokens) request_geo.max_tokens = image_max_tokens;
+        const Size sz = fit_size(img.w, img.h, request_geo);
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);
-        patchify(planar, sz, geo, patches);
+        patchify(planar, sz, request_geo, patches);
         if (!encode(patches, sz, out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
         const int nx = sz.w / 32, ny = sz.h / 32, n = nx * ny;
         FILE* o = std::fopen(out_path.c_str(), "wb");

@@ -243,6 +243,56 @@ int main() {
             }
         }
     }
+#if BASALT_CUDA_CC == 75
+    { // Turing BF16 gate inputs and prefix stability at both supported head counts.
+        const int Tc = 37;
+        for (const int HV : {32, 48}) {
+            std::vector<uint16_t> x((size_t) Tc * H), w((size_t) 2 * HV * H);
+            for (auto& v : x) v = bf(nd(rng));
+            for (auto& v : w) v = bf(0.02f * nd(rng));
+            auto dt = randn(HV, 0.5f), sa = randn(HV, 0.3f);
+            for (auto& v : sa) v = -std::exp(v);
+            auto* dx = up(x);
+            auto* dw = up(w);
+            auto* ddt = up(dt);
+            auto* dsa = up(sa);
+            float *dg = nullptr, *db = nullptr;
+            cudaMalloc(&dg, (size_t) Tc * HV * sizeof(float));
+            cudaMalloc(&db, (size_t) Tc * HV * sizeof(float));
+            basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
+            const auto g = down(dg, (size_t) Tc * HV), b = down(db, (size_t) Tc * HV);
+            std::vector<double> wg(g.size()), wb(b.size());
+            for (int t = 0; t < Tc; ++t)
+                for (int h = 0; h < HV; ++h) {
+                    double a = 0, bs = 0;
+                    for (int k = 0; k < H; ++k) {
+                        a += (double) fb(x[(size_t) t * H + k]) * fb(w[(size_t) h * H + k]);
+                        bs += (double) fb(x[(size_t) t * H + k]) * fb(w[(size_t) (HV + h) * H + k]);
+                    }
+                    const double v = a + dt[h];
+                    wg[(size_t) t * HV + h] = (v > 20 ? v : std::log1p(std::exp(v))) * sa[h];
+                    wb[(size_t) t * HV + h] = 1 / (1 + std::exp(-bs));
+                }
+            std::printf("BF16 gate input HV=%d:\n", HV);
+            report("  gate", g, wg, 3e-4);
+            report("  beta", b, wb, 3e-5);
+            int differences = 0;
+            for (const int width : {1, 2, 8, 16}) {
+                for (int start = 0; start < Tc; start += width) {
+                    const int count = std::min(width, Tc - start);
+                    basalt::kernels::gdn_gating_proj(dx + (size_t) start * H, dw, ddt, dsa,
+                                                    dg, db, count, HV, H, S);
+                    const auto cg = down(dg, (size_t) count * HV), cb = down(db, (size_t) count * HV);
+                    differences += std::memcmp(cg.data(), g.data() + (size_t) start * HV, cg.size() * sizeof(float)) != 0;
+                    differences += std::memcmp(cb.data(), b.data() + (size_t) start * HV, cb.size() * sizeof(float)) != 0;
+                }
+            }
+            std::printf("  prefix/relocation mismatches: %d\n", differences);
+            if (differences) ++fails;
+            cudaFree(dx); cudaFree(dw); cudaFree(ddt); cudaFree(dsa); cudaFree(dg); cudaFree(db);
+        }
+    }
+#endif
     {   // dyn_conv2: base + dynamic two-tap convolution along the block, 16-channel groups
         const int G = 16, groups = H / G, LD = 4 * groups;
         auto x = randn((size_t) T * H), dyn = randn((size_t) T * LD, 0.3f), base = randn(2 * (size_t) H, 0.5f);

@@ -65,7 +65,6 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 
-uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
 /// The last look every abrupt exit runs through core::last_look (protocol.cpp): the recorder's bounded dump, `why`
@@ -388,6 +387,9 @@ public:
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
+#if BASALT_CUDA_CC == 75
+        TuringDraftRecovery draft_recovery;
+#endif
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,
         // the decode time, drafts and expert lookups of its first window
         std::string sum_prompt;

@@ -193,6 +193,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--image-media-only-checkpoint") o.image_media_only_checkpoint = true;
+        else if (a == "--image-prefill-yield-window") o.image_prefill_yield_window = true;
+        else if (a == "--image-prefill-beside") o.image_prefill_beside = true;
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||

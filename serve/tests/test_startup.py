@@ -181,7 +181,8 @@ class RegistryRules(unittest.TestCase):
 class BackgroundChecks(unittest.TestCase):
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
-                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
+                    config="c.json", vision="off", image_max_tokens=None, image_default_tokens=None,
+                    alias="X", skipped=[], grammar=True, debug=False)
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):

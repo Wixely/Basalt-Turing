@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -158,22 +159,34 @@ uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
 std::vector<uint8_t> resample_x(const uint8_t* src, int iw, int ih, int ow, const Taps& t) {
     constexpr int kBits = 22;
     std::vector<uint8_t> dst((size_t) ow * ih * 3);
-    for (int y = 0; y < ih; ++y) {
-        const uint8_t* row = src + (size_t) y * iw * 3;
-        uint8_t* d = dst.data() + (size_t) y * ow * 3;
-        for (int x = 0; x < ow; ++x) {
-            const int32_t* k = &t.w[(size_t) x * t.ksize];
-            const uint8_t* p = row + (size_t) t.start[x] * 3;
-            int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
-            for (int i = 0; i < t.count[x]; ++i, p += 3) {
-                s0 += p[0] * k[i];
-                s1 += p[1] * k[i];
-                s2 += p[2] * k[i];
+    auto rows = [&](int begin, int end) {
+        for (int y = begin; y < end; ++y) {
+            const uint8_t* row = src + (size_t) y * iw * 3;
+            uint8_t* d = dst.data() + (size_t) y * ow * 3;
+            for (int x = 0; x < ow; ++x) {
+                const int32_t* k = &t.w[(size_t) x * t.ksize];
+                const uint8_t* p = row + (size_t) t.start[x] * 3;
+                int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
+                for (int i = 0; i < t.count[x]; ++i, p += 3) {
+                    s0 += p[0] * k[i];
+                    s1 += p[1] * k[i];
+                    s2 += p[2] * k[i];
+                }
+                d[x * 3] = clip8(s0 >> kBits);
+                d[x * 3 + 1] = clip8(s1 >> kBits);
+                d[x * 3 + 2] = clip8(s2 >> kBits);
             }
-            d[x * 3] = clip8(s0 >> kBits);
-            d[x * 3 + 1] = clip8(s1 >> kBits);
-            d[x * 3 + 2] = clip8(s2 >> kBits);
         }
+    };
+    const unsigned threads = std::min(4u, std::thread::hardware_concurrency());
+    if ((size_t) ow * ih < 500000 || ih < 4 || threads < 2) {
+        rows(0, ih);
+    } else {
+        std::jthread workers[3];
+        for (unsigned i = 0; i + 1 < threads; ++i)
+            workers[i] = std::jthread(rows, (int) (i * ih / threads), (int) ((i + 1) * ih / threads));
+        rows((int) ((threads - 1) * ih / threads), ih);
+        for (auto& worker : workers) if (worker.joinable()) worker.join();
     }
     return dst;
 }

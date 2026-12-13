@@ -221,6 +221,11 @@ def make_handler(target: Service | Router):
             te = self.headers.get("Transfer-Encoding", "") or ""
             return te.split(",")[-1].strip().lower() == "chunked"
 
+        def _continue_upload(self) -> None:
+            # Acknowledge only after admission and length checks. Final responses still close the connection.
+            if self.request_version == "HTTP/1.1" and self.headers.get("Expect", "").strip().lower() == "100-continue":
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+
         def _read(self, n: int) -> bytes:
             """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
             stopped arriving into a 408 and gives the thread back, instead of holding it for the life of the server."""
@@ -241,6 +246,7 @@ def make_handler(target: Service | Router):
         def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
             """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
             read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
+            self._continue_upload()
             parts, total = [], 0
             while True:
                 line = self._readline(1025)
@@ -289,6 +295,8 @@ def make_handler(target: Service | Router):
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+            if length:
+                self._continue_upload()
             body = self._read(length)
             if len(body) != length:
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")
@@ -916,6 +924,8 @@ def make_handler(target: Service | Router):
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
                 else:
+                    if length:
+                        self._continue_upload()
                     complete = len(self.rfile.read(length)) == length
             except BadBody as e:
                 self.close_connection = True
@@ -1024,7 +1034,8 @@ def make_handler(target: Service | Router):
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                                 image_access=self._image_access())
+                                                 image_access=self._image_access(),
+                                                 image_max_tokens=req.get("image_max_tokens"))
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
@@ -1209,7 +1220,8 @@ def make_handler(target: Service | Router):
             self.svc.load()
             try:
                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
-                                                     image_access=self._image_access())
+                                                     image_access=self._image_access(),
+                                                     image_max_tokens=req.get("image_max_tokens"))
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, or an image without vision
@@ -1523,7 +1535,8 @@ def make_handler(target: Service | Router):
             self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                                 image_access=self._image_access())
+                                                 image_access=self._image_access(),
+                                                 image_max_tokens=req.get("image_max_tokens"))
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
             events = primed(self.svc.monitor.capture(

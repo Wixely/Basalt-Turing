@@ -287,6 +287,17 @@ public:
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
+    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
+        for (int i = 0; i < n; ++i) {
+            auto* se = dynamic_cast<Session*>(sessions[i]);
+            if (se == nullptr || &se->m_ != &m_) return fail("dense: a kept window belongs to another model");
+            if (!se->m_.o.kv_pool || se->drafter_ || se->block_) continue;
+            // A pooled session may keep its recurrent rows in shared scratch until settle.
+            if (Result r = se->settle(se->pend_pos_ + kept[i]); !r.ok()) return r;
+        }
+        return {};
+    }
+
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
 
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
@@ -1040,10 +1051,39 @@ public:
     void images_done() override { m_.vision_detach(); }
 
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override {
+        return prefill_image_rows(rows, n_rows, pos, image_grid, false);
+    }
+
+    bool prefill_embeddings_beside_supported() const override { return !m_.split && !m_.prompt_split; }
+
+    Result prefill_embeddings_beside(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override {
+        return prefill_image_rows(rows, n_rows, pos, image_grid, true);
+    }
+
+    Result prefill_image_rows(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid, bool beside) {
         if (n_rows == 0) return {};
+        const core::OnDevice on(m_.dev);
         if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
         if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
         if (Result s = settle(pos); !s.ok()) return s;
+        const cudaStream_t ps = beside ? m_.pre_stream : st_.stream;
+        if (beside) {
+            cudaEventRecord(m_.pre_in, st_.stream);
+            cudaStreamWaitEvent(ps, m_.pre_in, 0);
+        }
+        struct OnPrompt {
+            SessionState& st;
+            Model& m;
+            cudaStream_t own, ps;
+            bool beside;
+            ~OnPrompt() {
+                if (!beside) return;
+                cudaEventRecord(m.pre_out, ps);
+                cudaStreamWaitEvent(own, m.pre_out, 0);
+                st.stream = own;
+            }
+        } on_prompt{st_, m_, st_.stream, ps, beside};
+        st_.stream = ps;
         // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
         const int64_t p = pos + st_.rope_delta;
         const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
@@ -1060,7 +1100,7 @@ public:
                 pos3[(size_t) t * 3 + 2] = (int32_t) (grid ? p + j % nx : p + j);
             }
             std::string err;
-            if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
+            if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err, beside)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
             at += n;
         }

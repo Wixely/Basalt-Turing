@@ -1,5 +1,6 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "internal.hpp"
@@ -60,6 +61,9 @@ int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
 
 std::string Geometry::check() const {
+#if BASALT_CUDA_CC == 75
+    if (moe_experts > 0) return "this backend requires dense feed-forward layers";
+#endif
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
@@ -158,7 +162,11 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
-size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
+size_t prompt_workspace(const Geometry& g, size_t T, int64_t context, bool quantized) {
+    return quantized ? kernels::gqa_prompt_workspace_floats((int64_t)T, g.n_head, g.n_kv, context, kAttnSplits)
+                     : kernels::gqa_prompt_split_floats((int64_t)T, g.n_head, kAttnSplits);
+}
+size_t chunk_bytes(const Geometry& g, size_t T, int64_t context, bool quantized) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
@@ -167,7 +175,7 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
-                                              kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
+                                              prompt_workspace(g, T, context, quantized) * 4
                                         : 0;
     const size_t ffn = 3 * T * g.n_ff * 4;
     return keep + std::max({gdn, attn, ffn}) + T * 4 * 6 + 32 * 256;
@@ -186,8 +194,8 @@ bool decode_drafter(Model& m, std::string& err) {
     if (!bd.present || m.o.drafter != Drafter::Block) return true;
     // the memory and the new forms now (later sizing sees them); the kernels that make them once the weights have landed
     // (attach_drafter), in this order, through one scratch buffer of the largest matrix
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
-    size_t& tmp_bytes = m.drafter_tmp;
+    std::vector<std::function<bool(void*)>>& steps = m.layout_steps;
+    size_t& tmp_bytes = m.layout_tmp;
     auto q8 = [](const Linear& l) { return l.type == 8 && l.cols % 256 == 0 && l.rows > 0; };
     auto bytes = [](const Linear& l) { return (size_t) l.rows * (size_t) l.cols / 32 * 34; };
     auto in_place = [&](Linear& l) -> bool {
@@ -320,15 +328,16 @@ bool decode_drafter(Model& m, std::string& err) {
 }  // namespace
 
 bool attach_drafter(Model& m, std::string& err) {
-    if (m.drafter_steps.empty()) return true;
-    void* tmp = nullptr;
-    bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
-    for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
-    if (tmp) cudaFree(tmp);
-    m.drafter_steps.clear();
-    if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
-        err = m.o.arch + ": laying out the block drafter for decode windows failed";
-        return false;
+    if (!m.layout_steps.empty()) {
+        void* tmp = nullptr;
+        bool ok = m.layout_tmp == 0 || cudaMalloc(&tmp, m.layout_tmp) == cudaSuccess;
+        for (const auto& step : m.layout_steps) ok = ok && step(tmp);
+        if (tmp) cudaFree(tmp);
+        m.layout_steps.clear();
+        if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+            err = m.o.arch + ": laying out weights for decode windows failed";
+            return false;
+        }
     }
     return true;
 }
@@ -351,7 +360,8 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) +
+           chunk_bytes(g, kMinChunk, max_context, kv != 0) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -403,6 +413,9 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+#if BASALT_CUDA_CC == 75
+    prompt_nvfp4.reset();
+#endif
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -483,10 +496,11 @@ bool decode_planes(Model& m, std::string& err) {
             return false;
         }
     }
+    if (!prepare_weight_layout(m, err)) return false;
     m.wd = m.w;
     if (m.g.moe_experts <= 0) return true;
     namespace wg = kernels::wgemm;
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
+    std::vector<std::function<bool(void*)>>& steps = m.layout_steps;
     bool ok = true;
     auto conv = [&](Linear& l) {
         if (!l.w || l.type != 8 || l.cols % 256 != 0 || l.rows <= 0) return;
@@ -600,6 +614,42 @@ bool decode_planes(Model& m, std::string& err) {
 bool Model::ready_products(std::string& err) {
     mmq = std::make_unique<prefill::mmq::Context>();
     mmq_chunk = std::make_unique<prefill::mmq::Context>();
+#if BASALT_CUDA_CC == 75
+    size_t prompt_values = 0;
+    int prompt_columns = 0;
+    const auto prompt_capacity = [&](const Layer& layer) {
+        for (const Linear* l : {&layer.gate, &layer.up, &layer.down})
+            if (l->type == kTypeNvfp4Blocks) {
+                prompt_values = std::max(prompt_values, size_t(l->rows) * l->cols);
+                prompt_columns = std::max(prompt_columns, (int)l->cols);
+            }
+#if defined(SANDSTONE_TURING_PROMPT_480)
+        for (const Linear* l : {&layer.qkv, &layer.z, &layer.out, &layer.q, &layer.k, &layer.v, &layer.o})
+            if (l->type == kTypeNvfp4Blocks && l->rows >= 5120) {
+                prompt_values = std::max(prompt_values, size_t(l->rows) * l->cols);
+                prompt_columns = std::max(prompt_columns, (int)l->cols);
+            }
+#endif
+    };
+    for (const Layer& layer : w.layers) prompt_capacity(layer);
+    if (o.drafter == Drafter::Mtp) prompt_capacity(w.mtp.layer);
+    if (prompt_values) {
+        prompt_nvfp4 = std::make_unique<prefill::nvfp4::Context>();
+        if (!prompt_nvfp4->reserve(prompt_values, prompt_columns, kChunk, err)) return false;
+#if defined(SANDSTONE_TURING_FFN_CACHE)
+        constexpr size_t cache_limit = size_t(8) << 30;
+        size_t cache_bytes = 0;
+        for (const Layer& layer : w.layers)
+            for (const Linear* l : {&layer.gate, &layer.up}) {
+                if (!l->w || l->type != kTypeNvfp4Blocks || l->rows != 17408 || l->cols != 5120) continue;
+                const size_t bytes = size_t(l->rows) * l->cols * sizeof(uint16_t);
+                if (bytes > cache_limit - cache_bytes) continue;
+                ffn_cache_plan.push_back({l->w, (int)l->rows, (int)l->cols});
+                cache_bytes += bytes;
+            }
+#endif
+    }
+#endif
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
@@ -646,7 +696,7 @@ bool Model::ensure_chunk(std::string& err) {
     // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
     int rows = kChunk;
     for (;;) {
-        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t)rows, o.max_context, o.kv_quantized()));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
@@ -701,7 +751,7 @@ bool Model::ensure_chunk(std::string& err) {
         b.qo = pre_arena.take<float>(T * AQ);
         b.ao = pre_arena.take<float>(T * AQ);
         b.ag = pre_arena.take<float>(T * AQ);
-        b.attn_split = pre_arena.take<float>(kernels::gqa_prompt_split_floats((int64_t) T, gg.n_head, kAttnSplits));
+        b.attn_split = pre_arena.take<float>(prompt_workspace(gg, T, o.max_context, o.kv_quantized()));
         pre_arena.rewind(phase);
     }
     b.g = pre_arena.take<float>(T * gg.n_ff);
@@ -722,6 +772,7 @@ bool Model::ensure_chunk(std::string& err) {
 
 namespace {
 // A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+#if BASALT_CUDA_CC != 75
 bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
     const Geometry& g = m.g;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
@@ -757,6 +808,7 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.n_groups = arena.take<int32_t>(1);
     return ms.n_groups != nullptr;
 }
+#endif
 }  // namespace
 
 namespace {
@@ -769,7 +821,8 @@ uint64_t pool_position_bytes(const Model& m) {
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) +
+                           (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.o.max_context, m.o.kv_quantized()));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -781,6 +834,27 @@ bool room_for_session(Model& m, uint64_t reserve) {
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
+#if BASALT_CUDA_CC == 75 && defined(SANDSTONE_TURING_FFN_CACHE)
+    if (m.prompt_nvfp4 && !m.ffn_cache_plan.empty()) {
+        const core::OnDevice on(m.dev);
+        if (!m.ensure_chunk(err)) return false;
+        const uint64_t room = pool_room(m, reserve);
+        const uint64_t full = m.o.kv_pool ? m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context : 0;
+        constexpr uint64_t headroom = 512ull << 20;
+        constexpr uint64_t cache_limit = 8ull << 30;
+        const uint64_t cap = room > full + headroom ? std::min(cache_limit, room - full - headroom) : 0;
+        uint64_t bytes = 0;
+        std::vector<prefill::nvfp4::CachedWeight> selected;
+        for (const auto& weight : m.ffn_cache_plan) {
+            const uint64_t next = (uint64_t) weight.outputs * weight.columns * sizeof(uint16_t);
+            if (next > cap - bytes) break;
+            selected.push_back(weight);
+            bytes += next;
+        }
+        if (!selected.empty() && !m.prompt_nvfp4->cache(selected, err)) return false;
+        m.ffn_cache_plan.clear();
+    }
+#endif
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
@@ -800,6 +874,15 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
 }
 
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err) {
+#if BASALT_CUDA_CC == 75
+    const bool mtp = o.draft && o.drafter == Drafter::Mtp && o.spec >= 2 && o.spec <= 4 && !o.kv_quantized();
+    if ((o.draft && !mtp) || (!o.draft && o.drafter != Drafter::None) || o.spec > 4 ||
+        (o.kv_quantized() && o.spec > 1) || (o.vision && o.kv_quantized()) || o.kv_fp4 || o.kv_k8v5) {
+        err = o.arch + ": this backend requires an FP16 or INT8 cache; "
+                       "drafting requires FP16 MTP and --spec 2..4; vision requires FP16";
+        return nullptr;
+    }
+#endif
     ModelPtr m(new Model());
     cudaGetDevice(&m->dev);
     m->home = m->dev;
@@ -865,11 +948,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
                           (double) m->encoder->weights_bytes() / 1073741824.0);
     }
+#if BASALT_CUDA_CC != 75
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
     }
+#endif
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;

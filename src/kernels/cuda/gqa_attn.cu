@@ -1,8 +1,10 @@
+#include "basalt/kernels/half_mma.cuh"
 // src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/shared_copy.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -24,6 +26,22 @@ constexpr int kDecSplits = 64;        // a decode row's blocks per KV head (its 
 constexpr int HD = 256;              // the prompt kernel's head width
 constexpr float kScaleLog2 = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256) * log2(e)
 constexpr float kNeg = -1e30f;
+
+#if BASALT_CUDA_CC == 75
+__device__ __forceinline__ unsigned kv8_half2(unsigned codes, unsigned scale, unsigned selector) {
+    const unsigned bits = __byte_perm(codes, 0x64006400u, selector), offset = 0x64806480u;
+    const __half2 v = __hsub2_rn(*reinterpret_cast<const __half2*>(&bits), *reinterpret_cast<const __half2*>(&offset));
+    const __half2 y = __hmul2_rn(v, *reinterpret_cast<const __half2*>(&scale));
+    return *reinterpret_cast<const unsigned*>(&y);
+}
+__device__ __forceinline__ uint4 kv8_half8(uint2 codes, uint16_t scale) {
+    codes.x ^= 0x80808080u;
+    codes.y ^= 0x80808080u;
+    const unsigned s = (unsigned)scale | ((unsigned)scale << 16);
+    return make_uint4(kv8_half2(codes.x, s, 0x5150), kv8_half2(codes.x, s, 0x5352),
+                      kv8_half2(codes.y, s, 0x5150), kv8_half2(codes.y, s, 0x5352));
+}
+#endif
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -119,18 +137,32 @@ __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
 // saw no cell of it ({max kNeg, sum 0, zeros}: every term they add is an exact zero), so the merge stops at the last
 // split that holds one of its cells; the sums and their order are those of the full loop.
-template <int HD, class SegView = DecSegs>
-__global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const SegView segs) {
-    pdl_launch_dependents();
-    pdl_wait();
-    const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
+template <int HD, class SegView>
+__device__ __forceinline__ void decode_merge_stage(const float* part, int n_head, int gx, float* out,
+                                                   const float* gate_q, uint16_t* gated16, const SegView segs,
+                                                   int h, int row, int d) {
     const int* row0 = seg_row0(segs);
     const int k = seg_of(row0, seg_n(segs), row), t = row - row0[k];
     const Range r = seg_range(segs, k);
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    __shared__ float weights[kDecSplits];
+    float m = kNeg;
+    for (int b = d & 31; b < used; b += 32) m = fmaxf(m, p[(int64_t)b * (HD + 2)]);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    if (d < used) weights[d] = exp2f(p[(int64_t)d * (HD + 2)] - m);
+    __syncthreads();
+    float l = 0.0f, a = 0.0f;
+    for (int b = 0; b < used; ++b) {
+        const float* pb = p + (int64_t)b * (HD + 2);
+        const float w = weights[b];
+        l = fmaf(pb[1], w, l);
+        a = fmaf(pb[2 + d], w, a);
+    }
+#else
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
     float l = 0.0f, a = 0.0f;
@@ -140,6 +172,7 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
         l = fmaf(pb[1], w, l);
         a = fmaf(pb[2 + d], w, a);
     }
+#endif
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
     if (out) out[i] = o;
@@ -147,6 +180,14 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
         const float v = gate_q ? o / (1.0f + expf(-gate_q[((int64_t) row * n_head + h) * 2 * HD + HD + d])) : o;
         gated16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
+}
+
+template <int HD, class SegView = DecSegs>
+__global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out,
+                                                         const float* gate_q, uint16_t* gated16, const SegView segs) {
+    pdl_launch_dependents();
+    pdl_wait();
+    decode_merge_stage<HD>(part, n_head, gx, out, gate_q, gated16, segs, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
 // the splits a row's chunks go to: from the capacity's chunks alone
@@ -161,24 +202,28 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
-__device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+[[maybe_unused]] __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
 __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    half_mma::f32(c, a0, a1, a2, a3, b0, b1);
 }
 __device__ __forceinline__ void mma16816_h(unsigned (&c)[2], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                            unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a2), "r"(a3), "r"(b1));
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(c[0]), "+r"(c[1])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
-__device__ __forceinline__ void mma16832_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+[[maybe_unused]] __device__ __forceinline__ void mma16832_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                             unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
@@ -270,6 +315,12 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                                      kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
                 } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
+#if BASALT_CUDA_CC == 75
+                    kw = kv8_half8(*reinterpret_cast<const uint2*>(kv_head((const int8_t*)c8.k, c8.cs, ce, n_kv, kvh, HD) + d8),
+                                   kv_head((const uint16_t*)c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]);
+                    vw = kv8_half8(*reinterpret_cast<const uint2*>(kv_head((const int8_t*)c8.v, c8.cs, ce, n_kv, kvh, HD) + d8),
+                                   kv_head((const uint16_t*)c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]);
+#else
                     const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
                     const float sv = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
                     int8_t kb[8], vb[8];
@@ -283,6 +334,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                     }
                     kw = *reinterpret_cast<uint4*>(kh);
                     vw = *reinterpret_cast<uint4*>(vh);
+#endif
                 } else {
                     kw = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                     vw = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
@@ -339,6 +391,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                     kw = kv4_decode8(pk[j].x, psk[j]);
                     vw = kv4_decode8(pv[j].x, psv[j]);
                 } else if constexpr (I8) {
+#if BASALT_CUDA_CC == 75
+                    kw = kv8_half8(pk[j], psk[j]);
+                    vw = kv8_half8(pv[j], psv[j]);
+#else
                     const float sk = __half2float(__ushort_as_half(psk[j]));
                     const float sv = __half2float(__ushort_as_half(psv[j]));
                     int8_t kb[8], vb[8];
@@ -352,6 +408,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                     }
                     kw = *reinterpret_cast<uint4*>(kh);
                     vw = *reinterpret_cast<uint4*>(vh);
+#endif
                 } else {
                     kw = pk[j];
                     vw = pv[j];
@@ -521,6 +578,15 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
             // each row: the chunk's max over its cells, p = exp2(s - max') there (0 elsewhere), the running {max, sum}
             for (int i = warp; i < R; i += 4) {
                 if (c0 >= tile_hi[i / 16]) continue;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+                if (m0 + i >= M) {
+#pragma unroll
+                    for (int u = 0; u < CHUNK / 32; ++u)
+                        ps[i * PL + lane + 32 * u] = __float2half_rn(0.0f);
+                    if (lane == 0) ra[i] = 1.0f;
+                    continue;
+                }
+#endif
                 float pv[CHUNK / 32], mx = kNeg;
 #pragma unroll
                 for (int u = 0; u < CHUNK / 32; ++u) {
@@ -681,7 +747,7 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
     launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16);
 }
 
-__device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+[[maybe_unused]] __device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                               unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
@@ -691,19 +757,27 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
 }
-__device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+[[maybe_unused]] __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#else
+    shared_copy::load_zero<16>(dst, src, ok);
+#endif
 }
-__device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+[[maybe_unused]] __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
+#else
+    shared_copy::load_zero<8>(dst, src, ok);
+#endif
 }
-__device__ __forceinline__ float h2f(uint16_t u) { return __half2float(__ushort_as_half(u)); }
-__device__ __forceinline__ float ex2(float x) {   // 2^x, -inf -> 0
+[[maybe_unused]] __device__ __forceinline__ float h2f(uint16_t u) { return __half2float(__ushort_as_half(u)); }
+[[maybe_unused]] __device__ __forceinline__ float ex2(float x) {   // 2^x, -inf -> 0
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
-__device__ __forceinline__ float warp_max(float v) {
+[[maybe_unused]] __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
@@ -722,7 +796,12 @@ __device__ __forceinline__ float quad_sum(float v) {
 // a K/V tile is read once for every head of the group.  Warp w owns rows 16 w .. 16 w + 15.  Cells stream in tiles of
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
-constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
+#if BASALT_CUDA_CC == 75
+constexpr int PNW = 6;
+#else
+constexpr int PNW = 6;
+#endif
+constexpr int PROWS = 16 * PNW, PBN = 32;
 constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
 struct PromptSmem16 {
@@ -730,7 +809,57 @@ struct PromptSmem16 {
     __half k[PBN][LDH];
     __half v[PBN][LDH];
 };
+#if BASALT_CUDA_CC == 75
+struct PromptCompactSmem16 {
+    __half k[PBN][HD];
+    __half v[PBN][HD];
+};
 
+__device__ __forceinline__ unsigned prompt_kv_cell(unsigned tile, int row, int col) {
+    return tile + 2 * (row * HD + (col ^ ((row & 7) * 8)));
+}
+__device__ __forceinline__ void prompt_copy16(unsigned dst, const void* src, bool ok) {
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (ok) v = *reinterpret_cast<const uint4*>(src);
+    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" ::
+                 "r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+template<class IO>
+__device__ __forceinline__ float2 prompt_load2(const IO* p) {
+    if constexpr (std::is_same_v<IO, float>) return *reinterpret_cast<const float2*>(p);
+    else return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
+}
+template<class IO>
+__device__ __forceinline__ void prompt_store2(IO* p, float2 v) {
+    if constexpr (std::is_same_v<IO, float>) *reinterpret_cast<float2*>(p) = v;
+    else *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(v.x, v.y);
+}
+template<bool Transpose>
+__device__ __forceinline__ void prompt_ldsm(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned p) {
+    if constexpr (Transpose)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(p));
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(p));
+}
+using PromptF16Smem = PromptCompactSmem16;
+#else
+using PromptF16Smem = PromptSmem16;
+#endif
+
+#if BASALT_CUDA_CC == 75
+template<class IO>
+__device__ __forceinline__ void prompt_f16_stage(const IO* __restrict__ q, const __half* __restrict__ kc,
+                                                const __half* __restrict__ vc, int n_head, int n_kv,
+                                                int64_t pos0, int64_t T, IO* __restrict__ out, KvFar far_kv,
+                                                int64_t cs, PromptCompactSmem16& sm, int tid, int tile_x,
+                                                int kvh, int tiles_x) {
+    const int lane = tid & 31, warp = tid >> 5;
+    const unsigned kt = smem_u32(&sm.k[0][0]), vt = smem_u32(&sm.v[0][0]);
+    const int G = n_head / n_kv, PB = PROWS / G;
+    const int64_t q0 = (int64_t) (tiles_x - 1 - tile_x) * PB;
+#else
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
@@ -741,6 +870,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
     const int64_t q0 = (int64_t) (gridDim.x - 1 - blockIdx.x) * PB;   // the longest tiles first
+#endif
     const int64_t last_pos = min(T, q0 + PB) - 1;
     const int64_t cells = pos0 + last_pos + 1;
     const int g = lane >> 2, tq = lane & 3;
@@ -748,6 +878,25 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
     const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
 
+#if BASALT_CUDA_CC == 75
+    unsigned qa[HD / 16][4];
+#pragma unroll
+    for (int k = 0; k < HD; k += 16) {
+        float2 a = make_float2(0, 0), b = a, c = a, d = a;
+        if (pos_a < T) {
+            a = prompt_load2(q + (pos_a * n_head + head_a) * HD + k + 2 * tq);
+            c = prompt_load2(q + (pos_a * n_head + head_a) * HD + k + 8 + 2 * tq);
+        }
+        if (pos_b < T) {
+            b = prompt_load2(q + (pos_b * n_head + head_b) * HD + k + 2 * tq);
+            d = prompt_load2(q + (pos_b * n_head + head_b) * HD + k + 8 + 2 * tq);
+        }
+        qa[k / 16][0] = pack_h2(a.x, a.y);
+        qa[k / 16][1] = pack_h2(b.x, b.y);
+        qa[k / 16][2] = pack_h2(c.x, c.y);
+        qa[k / 16][3] = pack_h2(d.x, d.y);
+    }
+#else
     for (int i = tid; i < PROWS * HD / 4; i += PNW * 32) {
         const int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
         const int64_t pos = q0 + r / G;
@@ -757,6 +906,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
         *reinterpret_cast<__half2*>(&sm.q[r][c]) = __floats2half2_rn(v.x, v.y);
         *reinterpret_cast<__half2*>(&sm.q[r][c + 2]) = __floats2half2_rn(v.z, v.w);
     }
+#endif
 
     float o[HD / 8][4];
 #pragma unroll
@@ -772,10 +922,19 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             const bool ok = c0 + r < cells;
             int64_t cell = ok ? c0 + r : 0;
             const bool fa = kv_far(far_kv, cell);
+#if BASALT_CUDA_CC == 75
+            prompt_copy16(prompt_kv_cell(kt, r, c),
+                 kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+            prompt_copy16(prompt_kv_cell(vt, r, c),
+                 kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+#else
             cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
             cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+#endif
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
 
         // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)
@@ -784,12 +943,21 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
         for (int n = 0; n < PBN / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
 #pragma unroll
         for (int k = 0; k < HD; k += 16) {
+#if BASALT_CUDA_CC == 75
+            const unsigned a0 = qa[k / 16][0], a1 = qa[k / 16][1], a2 = qa[k / 16][2], a3 = qa[k / 16][3];
+#else
             unsigned a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sm.q[warp * 16 + (lane & 15)][k + (lane >> 4) * 8]);
+#endif
 #pragma unroll
             for (int n = 0; n < PBN / 8; n += 2) {
                 unsigned b0, b1, b2, b3;
+#if BASALT_CUDA_CC == 75
+                prompt_ldsm<false>(b0, b1, b2, b3, prompt_kv_cell(kt, n * 8 + (lane & 7) + ((lane >> 4) << 3),
+                                                     k + ((lane >> 3) & 1) * 8));
+#else
                 ldsm_x4(b0, b1, b2, b3, &sm.k[n * 8 + (lane & 7) + ((lane >> 4) << 3)][k + ((lane >> 3) & 1) * 8]);
+#endif
                 mma16816(s[n], a0, a1, a2, a3, b0, b1);
                 mma16816(s[n + 1], a0, a1, a2, a3, b2, b3);
             }
@@ -840,7 +1008,11 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             for (int j = 0; j < PBN / 16; ++j) {
                 unsigned b0, b1, b2, b3;
                 // V rows are cells (k), columns dims (n): transposed loads give the col-major B of dims n*8.., n*8+8..
+#if BASALT_CUDA_CC == 75
+                prompt_ldsm<true>(b0, b1, b2, b3, prompt_kv_cell(vt, j * 16 + (lane & 15), n * 8 + (lane >> 4) * 8));
+#else
                 ldsm_x4_t(b0, b1, b2, b3, &sm.v[j * 16 + (lane & 15)][n * 8 + (lane >> 4) * 8]);
+#endif
                 mma16816_h(d0, pa[j][0], pa[j][1], pa[j][2], pa[j][3], b0, b1);
                 mma16816_h(d1, pa[j][0], pa[j][1], pa[j][2], pa[j][3], b2, b3);
             }
@@ -860,10 +1032,52 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 #pragma unroll
     for (int n = 0; n < HD / 8; ++n) {
         const int col = n * 8 + tq * 2;
+#if BASALT_CUDA_CC == 75
+        if (pos_a < T) prompt_store2(out + (pos_a * n_head + head_a) * HD + col, make_float2(o[n][0] * ia, o[n][1] * ia));
+        if (pos_b < T) prompt_store2(out + (pos_b * n_head + head_b) * HD + col, make_float2(o[n][2] * ib, o[n][3] * ib));
+#else
         if (pos_a < T) *reinterpret_cast<float2*>(out + (pos_a * n_head + head_a) * HD + col) = make_float2(o[n][0] * ia, o[n][1] * ia);
         if (pos_b < T) *reinterpret_cast<float2*>(out + (pos_b * n_head + head_b) * HD + col) = make_float2(o[n][2] * ib, o[n][3] * ib);
+#endif
     }
 }
+
+#if BASALT_CUDA_CC == 75
+__global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                                          const __half* __restrict__ vc, int n_head, int n_kv,
+                                                          int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
+                                                          int64_t cs) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    auto& sm = *reinterpret_cast<PromptCompactSmem16*>(smem_raw);
+    prompt_f16_stage(q, kc, vc, n_head, n_kv, pos0, T, out, far_kv, cs, sm, threadIdx.x, blockIdx.x, blockIdx.y, gridDim.x);
+}
+__device__ __forceinline__ void prompt_unpack_stage(KvInt8 q8, KvFar far_kv, int n_kv, __half* kc, __half* vc,
+                                                    int64_t cell, int tid) {
+    int64_t source_cell = cell;
+    const KvInt8 cache = kv_far(far_kv, source_cell) ? far_kv.q8 : q8;
+    for (int i = tid; i < n_kv * (HD / 8); i += 128) {
+        const int head = i / (HD / 8), col = (i % (HD / 8)) * 8;
+        const uint2 k = *reinterpret_cast<const uint2*>(kv_head(cache.k, cache.cs, source_cell, n_kv, head, HD) + col);
+        const uint2 v = *reinterpret_cast<const uint2*>(kv_head(cache.v, cache.cs, source_cell, n_kv, head, HD) + col);
+        const uint16_t ks = kv_head(cache.ks, cache.cs, source_cell, n_kv, head, HD / 64)[col / 64];
+        const uint16_t vs = kv_head(cache.vs, cache.cs, source_cell, n_kv, head, HD / 64)[col / 64];
+        const int64_t at = (cell * n_kv + head) * HD + col;
+        *reinterpret_cast<uint4*>(kc + at) = kv8_half8(k, ks);
+        *reinterpret_cast<uint4*>(vc + at) = kv8_half8(v, vs);
+    }
+}
+__global__ void prompt_unpack_kernel(KvInt8 q8, KvFar far_kv, int n_kv, __half* kc, __half* vc) {
+    prompt_unpack_stage(q8, far_kv, n_kv, kc, vc, blockIdx.x, threadIdx.x);
+}
+template<class IO>
+__global__ void __launch_bounds__(PNW * 32) prompt_cache_kernel(const IO* __restrict__ q, const __half* kc, const __half* vc,
+                                                            int n_head, int n_kv, int64_t pos0, int64_t T, IO* __restrict__ out) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    auto& sm = *reinterpret_cast<PromptCompactSmem16*>(smem_raw);
+    prompt_f16_stage(q, kc, vc, n_head, n_kv, pos0, T, out, {}, 0, sm,
+                     threadIdx.x, blockIdx.x, blockIdx.y, gridDim.x);
+}
+#endif
 
 // ---------------------------------------------------------------- prompt, int8 cache
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.  The structure follows
@@ -884,22 +1098,22 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 // normalized by its own sum with their (max, sum) and prompt_i8_merge_kernel combines the splits.
 constexpr int I8BC = 64;                                   // cells per key tile
 constexpr int I8_TILE = I8BC * HD;                         // bytes of one tile's K (or V) codes
-constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
+[[maybe_unused]] constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
 
 template <int W> constexpr int i8_smem() { return W * 16 * HD + 2 * I8_STAGE; }
 
 // IO: the queries and the output rows in FP32 or BF16 (the prompt chunk's)
 __device__ __forceinline__ float io_ld(const float* p) { return *p; }
 __device__ __forceinline__ float io_ld(const __nv_bfloat16* p) { return __bfloat162float(*p); }
-__device__ __forceinline__ void io_st4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
-__device__ __forceinline__ void io_st4(__nv_bfloat16* p, float4 v) {
+[[maybe_unused]] __device__ __forceinline__ void io_st4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
+[[maybe_unused]] __device__ __forceinline__ void io_st4(__nv_bfloat16* p, float4 v) {
     const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
     *reinterpret_cast<uint2*>(p) = make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
 }
 __device__ __forceinline__ void io_st1(float* p, float v) { *p = v; }
 __device__ __forceinline__ void io_st1(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-__device__ __forceinline__ void io_st2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
-__device__ __forceinline__ void io_st2(__nv_bfloat16* p, float2 v) {
+[[maybe_unused]] __device__ __forceinline__ void io_st2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
+[[maybe_unused]] __device__ __forceinline__ void io_st2(__nv_bfloat16* p, float2 v) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
     *reinterpret_cast<unsigned*>(p) = *reinterpret_cast<const unsigned*>(&h);
 }
@@ -1392,6 +1606,44 @@ int opt_in_device() {
     return dev;
 }
 
+#if BASALT_CUDA_CC == 75
+bool prompt_int8_cache(const KvInt8& q8) {
+    return q8.k && q8.v && q8.ks && q8.vs && !q8.fp4 && !q8.k8v5 && q8.cs >= 0;
+}
+template<class IO>
+void launch_prompt_q8(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T,
+                      IO* out, cudaStream_t st, KvFar far_kv, float* workspace, size_t workspace_floats) {
+    if (!prompt_int8_cache(q8) || n_kv < 1 || n_head < n_kv || n_head % n_kv ||
+        PROWS % (n_head / n_kv) || pos0 < 0 || pos0 > INT32_MAX - T ||
+        (far_kv.at < pos0 + T && (far_kv.at < 0 || !prompt_int8_cache(far_kv.q8)))) {
+        basalt::log::error("basalt", "gqa_prompt_attn: invalid int8 cache or head layout");
+        std::exit(1);
+    }
+    const size_t values = (size_t)(pos0 + T) * n_kv * HD;
+    if (!workspace || workspace_floats < values) {
+        basalt::log::error("basalt", "gqa_prompt_attn: int8 prompt workspace is too small");
+        std::exit(1);
+    }
+    static std::atomic<bool> raised[64];
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_cache_kernel<IO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(PromptCompactSmem16)) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    auto* kc = reinterpret_cast<__half*>(workspace);
+    auto* vc = kc + values;
+    prompt_unpack_kernel<<<(unsigned)(pos0 + T), 128, 0, st>>>(q8, far_kv, n_kv, kc, vc);
+    prompt_cache_kernel<<<grid, PNW * 32, sizeof(PromptCompactSmem16), st>>>(q, kc, vc, n_head, n_kv, pos0, T, out);
+    check("gqa_prompt_attn");
+}
+#endif
+
 template <int W, bool Split, class IO = float>
 void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* out, KvInt8 q8, int splits,
                       float* scratch, cudaStream_t st, KvFar far_kv) {
@@ -1486,7 +1738,7 @@ struct I8Plan {
     int warps = 8, splits = 1;
 };
 std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
-I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
+[[maybe_unused]] I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
     constexpr int kMaxSplits = 8;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
     if (dev < 0) cudaGetDevice(&dev);
@@ -1715,8 +1967,23 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
     return (size_t) splits * T * n_head * (HD + 2);   // the splits' rows, then their (max, sum) pairs
 }
 
+size_t gqa_prompt_workspace_floats(int64_t T, int n_head, int n_kv, int64_t cells, int splits) {
+#if BASALT_CUDA_CC == 75
+    (void)T; (void)n_head; (void)splits;
+    return (size_t)cells * n_kv * HD;
+#else
+    (void)n_kv; (void)cells;
+    return gqa_prompt_split_floats(T, n_head, splits);
+#endif
+}
+
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
+#if BASALT_CUDA_CC == 75
+    if (T <= 0) return;
+    launch_prompt_q8(reinterpret_cast<const __nv_bfloat16*>(q), q8, n_head, n_kv, pos0, T,
+                     reinterpret_cast<__nv_bfloat16*>(out), (cudaStream_t) stream, far_kv, split_scratch, split_floats);
+#else
     if (T <= 0) return;
     if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
         basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
@@ -1734,6 +2001,7 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
     else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
     check("gqa_prompt_attn_bf16");
+#endif
 }
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
@@ -1745,6 +2013,13 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 75
+    if (q8.k) {
+        launch_prompt_q8(q, q8, n_head, n_kv, pos0, T, out, st, far_kv, split_scratch, split_floats);
+        return;
+    }
+    {
+#else
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
@@ -1753,10 +2028,11 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
     } else {
+#endif
         static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
         const int dev = opt_in_device();
         if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
+            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptF16Smem)) !=
                 cudaSuccess) {
                 basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
                 std::exit(1);
@@ -1765,7 +2041,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         }
         const int pb = PROWS / (n_head / n_kv);
         const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
+        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptF16Smem), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");

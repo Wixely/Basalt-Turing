@@ -454,7 +454,7 @@ endif()
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
-add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
+add_library(dense STATIC src/dense/model.cpp src/dense/weight_layout.cpp src/dense/forward.cpp src/dense/prompt_ffn.cpp src/dense/prompt_gdn.cpp src/dense/prompt_attn.cpp src/dense/session.cpp src/dense/stage.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp)
@@ -877,6 +877,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/iq_kernels.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
+                        src/kernels/cuda/gdn_gates.cu
+                        src/kernels/cuda/gdn_prompt_output.cu
                         src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
@@ -2430,7 +2432,7 @@ target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target}
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 endif()
 # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)
-add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
+add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu src/prefill/fp8_quantize.cu)
 set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the block-scaled mma
 target_include_directories(prefill_fp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp8 PUBLIC core ${_gpu_runtime_target})
@@ -2463,7 +2465,7 @@ add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
-add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
+add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu src/prefill/fp4_quantize.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
@@ -2813,3 +2815,5 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
 endif()
+
+include(cmake/turing.cmake)

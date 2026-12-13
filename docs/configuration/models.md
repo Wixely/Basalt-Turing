@@ -20,9 +20,19 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `lazy`, `open`, `debug`, `request-lines`.
-- An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
+- An entry takes engine flags and these server options: `gpu`, `vision`, `image-max-tokens`, `image-default-tokens`, `max-running`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
+- `image-max-tokens` sets the resident encoder's limit for each image, from 64 to 4096 merged tokens. The default is
+  4096. A smaller value can reduce memory and encoding time at the cost of image detail. The model's context must also
+  have room for the image tokens, text and reply. This setting applies to numbered GPU sidecars and the CPU sidecar.
+  A request can set `image_max_tokens` to an integer from 64 up to this startup limit. The setting is available on
+  `/v1/chat/completions`, `/v1/responses` and `/v1/messages` with a resident encoder. An omitted request value uses
+  `image-default-tokens` if configured, otherwise the startup limit. Set `image-max-tokens` to 1024 and
+  `image-default-tokens` to 512 to keep fast images at 512 while allowing a document request to select 1024.
+  Images encoded at different request limits have separate cache entries.
+- With `--lazy`, a resident image encoder starts with the model on the first request. `--idle-unload` stops both after
+  the idle interval; the next request starts the encoder before the model. The first request includes loading time.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
 

@@ -1,5 +1,8 @@
 // src/dense/forward.cpp - the layer loop of a decode window and of a prompt chunk, and the drafter's passes.
 #include "internal.hpp"
+#include "basalt/dense/prompt_ffn.hpp"
+#include "basalt/dense/prompt_attn.hpp"
+#include "basalt/dense/prompt_gdn.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -10,12 +13,14 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/nvfp4_blocks.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
@@ -55,6 +60,12 @@ int64_t draft_vocab(const Model& m) {
 
 // rows 0..T-1 of x readied for products of `type`
 const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (type == kTypeNvfp4Blocks) {
+            kernels::quantize_q8_1_rows(x, T, cols, m.ws.x8, s);
+            return m.ws.x8;
+        }
+    }
     if (on_wg(type)) {
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
@@ -65,6 +76,12 @@ const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaSt
 // the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
 const void* wnorm(Model& m, const float* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
                   cudaStream_t s) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (type == kTypeNvfp4Blocks) {
+            kernels::nvfp4b::norm_pack(x, w, eps, cols, T, m.ws.x8, xn, s);
+            return m.ws.x8;
+        }
+    }
     if (on_wg(type)) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
@@ -75,6 +92,12 @@ const void* wnorm(Model& m, const float* x, const float* w, float* xn, int type,
 // the same for BF16 rows (the residual)
 const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
                   cudaStream_t s) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (type == kTypeNvfp4Blocks) {
+            kernels::nvfp4b::norm_pack(x, w, eps, cols, T, m.ws.x8, xn, s);
+            return m.ws.x8;
+        }
+    }
     if (on_wg(type)) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
@@ -89,6 +112,12 @@ void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (l.type == kTypeNvfp4Blocks) {
+            kernels::nvfp4b::product(l.w, xq, y, (int) l.cols, (int) l.rows, T, m.ws.xq, s);
+            return;
+        }
+    }
     prefill::mmq::Product p;
     p.w = l.w;
     p.type = l.type;
@@ -121,6 +150,12 @@ wg::Matrix wmat(const Linear& l, float* y) {
 
 // y [T][rows] = scale W x
 void prod(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (l.type == kTypeNvfp4Blocks) {
+            kernels::nvfp4b::scaled(l.w, xq, y, nullptr, l.scale, (int) l.cols, (int) l.rows, T, m.ws.xq, s);
+            return;
+        }
+    }
     if (on_wg(l.type)) {
         wg::Call c = wcall(l);
         c.m[0] = wmat(l, y);
@@ -152,6 +187,12 @@ void prod_group(Model& m, const float* x, const void* xq, int type, std::initial
 }
 // x [T][rows] += scale W y into the BF16 residual (the add in fp32, rounded once; in the window gemm's epilogue)
 void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cudaStream_t s) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (l.type == kTypeNvfp4Blocks) {
+            kernels::nvfp4b::scaled(l.w, yq, nullptr, x, l.scale, (int) l.cols, (int) l.rows, T, m.ws.xq, s);
+            return;
+        }
+    }
     if (on_wg(l.type)) {
         wg::Call c = wcall(l, wg::Epilogue::AddBf16);
         c.m[0] = wmat(l, nullptr);
@@ -166,6 +207,15 @@ void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cud
 // next product's bf16 rows (`h16`; h may then be null)
 void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x, const void* xq, float* h, int T,
                  cudaStream_t s, void* h16 = nullptr) {
+    if constexpr (kernels::nvfp4b::available) {
+        if (gate.type == kTypeNvfp4Blocks && up.type == gate.type && gate.cols == up.cols && gate.rows == up.rows) {
+            float* out = h ? h : m.ws.h;
+            kernels::nvfp4b::swiglu(gate.w, up.w, xq, out, gate.scale, up.scale,
+                                    (int) gate.cols, (int) gate.rows, T, m.ws.xq, s);
+            if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
+            return;
+        }
+    }
     if (gate.type == kTypeNvfp4Planes && up.type == gate.type) {
         wg::Call c = wcall(gate, wg::Epilogue::SwiGLU);
         c.n = 2;
@@ -189,10 +239,40 @@ void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x,
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
 
+#if BASALT_CUDA_CC == 75
+#if defined(SANDSTONE_TURING_PROMPT_480)
+// A 512-token image budget often yields a 19 x 25 grid.
+constexpr int kPromptHalfRows = 475;
+#elif defined(SANDSTONE_TURING_FFN_512)
+constexpr int kPromptHalfRows = 512;
+#else
+constexpr int kPromptHalfRows = 1024;
+#endif
+#endif
+
 // y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
 // the tensor scale applied
-void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+enum class ProductUse { Projection, FeedForward };
+void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s,
+          [[maybe_unused]] ProductUse use = ProductUse::Projection) {
     const void* xq = m.cs.xq;
+#if BASALT_CUDA_CC == 75
+#if defined(SANDSTONE_TURING_FFN_CACHE)
+    if (T >= kPromptHalfRows && l.type == kTypeNvfp4Blocks && m.prompt_nvfp4 && m.prompt_nvfp4->has_cached(l.w)) {
+        m.prompt_nvfp4->product_cached(l.w, xq, y, (int)l.rows, (int)l.cols, T, (int)l.rows, s);
+        return;
+    }
+#endif
+#if defined(SANDSTONE_TURING_PROMPT_480)
+    const bool prompt_half = use == ProductUse::FeedForward || (use == ProductUse::Projection && l.rows >= 5120);
+#else
+    const bool prompt_half = use == ProductUse::FeedForward;
+#endif
+    if (prompt_half && l.type == kTypeNvfp4Blocks && T >= kPromptHalfRows) {
+        m.prompt_nvfp4->product(l.w, xq, y, (int)l.rows, (int)l.cols, T, (int)l.rows, s);
+        return;
+    }
+#endif
     if (l.type == kTypeF8) {
         prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
         return;
@@ -216,6 +296,14 @@ void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     p.dst = y;
     p.ld_dst = l.rows;
     m.mmq_chunk->run(p, s);
+}
+
+void gemm_scaled(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+    gemm(m, l, y, T, s);
+    if constexpr (kernels::nvfp4b::available) {
+        if (l.type == kTypeNvfp4Blocks && l.scale)
+            kernels::scale_values(y, l.scale, (int64_t) T * l.rows, s);
+    }
 }
 
 // a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row) or MMQ's blocks in cs.xq; for NVFP4
@@ -264,7 +352,7 @@ kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
     a.ssm_a = L.ssm_a;
     a.z = b.z;
     a.gamma = L.gamma;
-    a.yq = b.x8;   // its q8_1 rows go unread
+    a.yq = b.x8;
     a.y = b.y;
     a.C = g.conv_channels();
     a.n_embd = H;
@@ -326,7 +414,9 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq :
+             kernels::nvfp4b::available && L.out.type == kTypeNvfp4Blocks ? b.x8 :
+             wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
@@ -334,6 +424,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
 // (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
+#if BASALT_CUDA_CC != 75
 void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
     namespace mmq = prefill::mmq;
@@ -401,10 +492,13 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     }
 }
 
+#endif
+
 void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
+#if BASALT_CUDA_CC != 75
     if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
         const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
         cudaEventRecord(m.ffn_fork, s);
@@ -418,6 +512,7 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
         return;
     }
+#endif
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
     const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
     if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
@@ -438,7 +533,6 @@ bool all_of(int type, std::initializer_list<const Linear*> ls) {
 }
 bool all_f8(std::initializer_list<const Linear*> ls) { return all_of(kTypeF8, ls); }
 bool all_nvfp4(std::initializer_list<const Linear*> ls) { return all_of(kTypeNvfp4Planes, ls); }
-prefill::fp8::Segment f8_seg(const Linear& l, void* dst) { return {(const uint8_t*) l.w, l.rows, l.scale, dst, l.rows}; }
 
 // The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
 // products and the GDN and attention kernels are BF16 too (a model on other matrix types keeps FP32 activations).
@@ -452,7 +546,8 @@ void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStream_t s) {
 }
 // x += W . a for a chunk's output projection on other matrix types (FP32 a): F8 and NVFP4 planes add into the BF16
 // residual in their epilogue (in fp32, rounded once), others through tmp
-void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
+void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s,
+                    ProductUse use = ProductUse::Projection) {
     ChunkScratch& b = m.cs;
     chunk_act(m, a, l.type, cols, T, s);
     if (l.type == kTypeF8) {
@@ -463,16 +558,9 @@ void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int
         prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
         return;
     }
-    gemm(m, l, b.tmp, T, s);
+    gemm(m, l, b.tmp, T, s, use);
     kernels::add_scaled(residual(b), b.tmp, post_scale(l), (int64_t) T * l.rows, s);
 }
-// x += W . a for an NVFP4 planes output projection of BF16 rows a whose producer gave each row's largest |value| (rowmax)
-void chunk_residual_fp4(Model& m, const Linear& l, const uint16_t* a, const float* rowmax, int64_t cols, int T, cudaStream_t s) {
-    ChunkScratch& b = m.cs;
-    prefill::fp4_dense::quantize_amax(a, rowmax, T, cols, cols, b.a4, b.gs, s);
-    prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
-}
-
 // K/V streaming, a prompt chunk: an attention layer reads its far cells from the model's VRAM stage instead of host
 // memory, one bus copy per layer and chunk rather than one per query tile.  The cells earlier chunks wrote go there on
 // the stage stream while the layers before it run (stage_prefetch, once the previous attention layer is done with the
@@ -530,76 +618,58 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
     const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o});
     if (f8 || nvfp4) {
-        // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
-        // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
-        const auto product = [&](const Linear& l, float* dst) {
-            prefill::fp4_dense::product_bf16(l.w, l.scale, l.rows, H, b.a4, b.gs, T, bf(dst), l.rows, s);
-        };
-        if (f8) prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, nullptr, s);
-        else prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
-        if (cells_only) {
-            if (f8) {
-                const prefill::fp8::Segment seg[2] = {f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
-                prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
-            } else {
-                product(L.k, b.k);
-                product(L.v, b.v);
-            }
-            kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
-                                          pos, s, q8, kc, vc, far_kv);
-            return;
-        }
-        if (f8) {
-            const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
-            prefill::fp8::gemm_segmented(seg, 3, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
-        } else {
-            product(L.q, b.qfull);
-            product(L.k, b.k);
-            product(L.v, b.v);
-        }
-        kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv,
-                                      bf(b.qo), pos, s, q8, kc, vc, far_kv);
+        PromptAttn a{{L.q.w, L.q.scale, L.q.rows, L.q.cols},
+                     {L.k.w, L.k.scale, L.k.rows, L.k.cols},
+                     {L.v.w, L.v.scale, L.v.rows, L.v.cols},
+                     {L.o.w, L.o.scale, L.o.rows, L.o.cols},
+                     residual(b), bf(b.qfull), bf(b.k), bf(b.v), bf(b.qo), bf(b.ag),
+                     L.attn_norm, L.q_norm, L.k_norm, b.pos, g.rope, g.n_head, g.n_kv, g.eps,
+                     f8 ? b.xq : b.a4, b.gs, b.hmax};
+        if (f8) prompt_attn_prepare_fp8(a, T, pos, kc, vc, s, q8, far_kv, cells_only);
+        else prompt_attn_prepare_fp4(a, T, pos, kc, vc, s, q8, far_kv, cells_only);
+        if (cells_only) return;
         const kernels::KvFar read = stage_far(m, far_kv, pos, T, s);
-        const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits);
-        uint8_t* e4 = (uint8_t*) b.xq;
-        float* e4s = prefill::fp8::act_scales(b.xq, T, AQ);
+        const size_t split = m.o.kv_quantized()
+                                 ? kernels::gqa_prompt_workspace_floats(m.chunk, g.n_head, g.n_kv, m.o.max_context, kAttnSplits)
+                                 : kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits);
         if (q8.k) {   // BF16 queries and output rows
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
             kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
             if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
-            if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
-            else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            if (f8) prompt_attn_finish_fp8(a, T, nullptr, bf(b.ao), s);
+            else prompt_attn_finish_fp4(a, T, nullptr, bf(b.ao), s);
         } else {      // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
             kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
             kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read);
             if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-            if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
-            else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
+            if (f8) prompt_attn_finish_fp8(a, T, b.ao, nullptr, s);
+            else prompt_attn_finish_fp4(a, T, b.ao, nullptr, s);
         }
-        if (f8) chunk_residual_f8(m, L.o, T, s);
-        else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
         return;
     }
     kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
     if (cells_only) {
         chunk_act(m, b.xn, L.k.type, H, T, s);
-        gemm(m, L.k, b.k, T, s);
+        gemm_scaled(m, L.k, b.k, T, s);
         if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
-        gemm(m, L.v, b.v, T, s);
+        gemm_scaled(m, L.v, b.v, T, s);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
                                  256, true, 0, nullptr, q8, far_kv);
         return;
     }
     chunk_act(m, b.xn, L.q.type, H, T, s);
-    gemm(m, L.q, b.qfull, T, s);
+    gemm_scaled(m, L.q, b.qfull, T, s);
     if (L.k.type != L.q.type) chunk_act(m, b.xn, L.k.type, H, T, s);
-    gemm(m, L.k, b.k, T, s);
+    gemm_scaled(m, L.k, b.k, T, s);
     if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
-    gemm(m, L.v, b.v, T, s);
+    gemm_scaled(m, L.v, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
-                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+                             m.o.kv_quantized()
+                                 ? kernels::gqa_prompt_workspace_floats(m.chunk, g.n_head, g.n_kv, m.o.max_context, kAttnSplits)
+                                 : kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits),
+                             stage_far(m, far_kv, pos, T, s));
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     chunk_residual(m, L.o, b.ag, AQ, T, s);
@@ -613,36 +683,23 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
     float* hist = state + (size_t) g.gdn_state * HV * g.gdn_state;
     const bool f8 = all_f8({&L.qkv, &L.z, &L.out}), nvfp4 = all_nvfp4({&L.qkv, &L.z, &L.out});
     if (f8 || nvfp4) {
-        // the norm in the quantizer (the normed rows kept for a/b, BF16), the qkv and z products BF16 out (F8: one product),
-        // the conv and the recurrence on BF16 rows, the closing norm straight to E4M3 for an F8 out, else to BF16 rows with
-        // each row's amax, read once by out's FP4 quantizer
-        if (f8) {
-            prefill::fp8::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.xq, bf(b.xn), s);
-            const prefill::fp8::Segment seg[2] = {f8_seg(L.qkv, b.qkv), f8_seg(L.z, b.z)};
-            prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::StoreBf16, s);
-        } else {
-            prefill::fp4_dense::rms_norm_quantize(residual(b), L.attn_norm, g.eps, T, H, b.a4, b.gs, bf(b.xn), s);
-            prefill::fp4_dense::product_bf16(L.qkv.w, L.qkv.scale, L.qkv.rows, H, b.a4, b.gs, T, bf(b.qkv), L.qkv.rows, s);
-            prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
-        }
-        kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
-        if (f8) {
-            kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
-                                         (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
-            chunk_residual_f8(m, L.out, T, s);
-            return;
-        }
-        kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
-                                     nullptr, nullptr, bf(b.yn), b.hmax, HV);
-        chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
+        PromptGdn a{{L.qkv.w, L.qkv.scale, L.qkv.rows, L.qkv.cols},
+                    {L.z.w, L.z.scale, L.z.rows, L.z.cols},
+                    {L.out.w, L.out.scale, L.out.rows, L.out.cols},
+                    residual(b), bf(b.xn), bf(b.qkv), bf(b.z), bf(b.y), bf(b.yn),
+                    L.attn_norm, L.w_ab, L.dt, L.ssm_a, L.conv, L.gamma,
+                    state, hist, b.gate, b.beta, f8 ? b.xq : b.a4, b.work, b.gs, b.hmax,
+                    HV, g.eps, g.gdn_gate};
+        if (f8) prompt_gdn_fp8(a, T, s);
+        else prompt_gdn_fp4(a, T, s);
         return;
     }
     {
         kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
         chunk_act(m, b.xn, L.qkv.type, H, T, s);
-        gemm(m, L.qkv, b.qkv, T, s);
+        gemm_scaled(m, L.qkv, b.qkv, T, s);
         if (L.z.type != L.qkv.type) chunk_act(m, b.xn, L.z.type, H, T, s);
-        gemm(m, L.z, b.z, T, s);
+        gemm_scaled(m, L.z, b.z, T, s);
     }
     kernels::gdn_gating_proj(b.xn, L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
     kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
@@ -654,6 +711,7 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
+#if BASALT_CUDA_CC != 75
     if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
         kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
         chunk_act(m, b.xn, L.gate.type, H, T, s);
@@ -667,34 +725,49 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
+#endif
+    const auto ffn_args = [&](void* act) {
+        return PromptFfn{{L.gate.w, L.gate.scale, L.gate.rows, L.gate.cols},
+                         {L.up.w, L.up.scale, L.up.rows, L.up.cols},
+                         {L.down.w, L.down.scale, L.down.rows, L.down.cols},
+                         residual(b), L.ffn_norm, g.eps, act, b.gs, b.hmax, b.g, b.u, b.h};
+    };
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {
-        // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
-        // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
-        uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
-        prefill::fp4_dense::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.a4, b.gs, nullptr, s);
-        prefill::fp4_dense::swiglu(L.gate.w, L.up.w, L.gate.scale, L.up.scale, L.gate.rows, H, b.a4, b.gs, T, h16, g.n_ff, s,
-                                   b.hmax);
-        prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
-        prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
+        prompt_ffn_fp4(ffn_args(b.a4), T, s);
         return;
     }
     if (all_f8({&L.gate, &L.up, &L.down})) {
-        // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
-        prefill::fp8::rms_norm_quantize(residual(b), L.ffn_norm, g.eps, T, H, b.xq, nullptr, s);
-        const prefill::fp8::Segment seg[2] = {f8_seg(L.gate, b.g), f8_seg(L.up, b.u)};
-        prefill::fp8::gemm_segmented(seg, 2, H, b.xq, T, prefill::fp8::Epilogue::Store, s);
-        kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, g.n_ff, g.n_ff, s);
-        prefill::fp8::quantize(b.h, T, g.n_ff, g.n_ff, b.xq, s);
-        chunk_residual_f8(m, L.down, T, s);
+        prompt_ffn_fp8(ffn_args(b.xq), T, s);
         return;
     }
     kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
     chunk_act(m, b.xn, L.gate.type, H, T, s);
-    gemm(m, L.gate, b.g, T, s);
-    if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
-    gemm(m, L.up, b.u, T, s);
-    kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
-    chunk_residual(m, L.down, b.h, g.n_ff, T, s);
+#if BASALT_CUDA_CC == 75
+    const bool prompt_pair = T >= kPromptHalfRows;
+#if defined(SANDSTONE_TURING_FFN_CACHE)
+    const bool cached_pair = T >= kPromptHalfRows && m.prompt_nvfp4 && m.prompt_nvfp4->has_cached(L.gate.w) &&
+                             m.prompt_nvfp4->has_cached(L.up.w);
+#else
+    const bool cached_pair = false;
+#endif
+    if (m.prompt_nvfp4 && L.gate.type == kTypeNvfp4Blocks && L.up.type == L.gate.type &&
+        L.gate.rows == L.up.rows && L.gate.cols == L.up.cols && L.gate.rows == g.n_ff &&
+        (prompt_pair || cached_pair)) {
+        m.prompt_nvfp4->product_unscaled(L.gate.w, b.xq, b.g, (int)L.gate.rows, (int)L.gate.cols,
+                                         T, (int)L.gate.rows, s);
+        const int* exponents = m.prompt_nvfp4->product_unscaled(L.up.w, b.xq, b.u, (int)L.up.rows, (int)L.up.cols,
+                                                                 T, (int)L.up.rows, s);
+        kernels::swiglu_scaled_rows(b.g, b.u, post_scale(L.gate), post_scale(L.up), exponents,
+                                    b.h, T, g.n_ff, g.n_ff, s);
+    } else
+#endif
+    {
+        gemm(m, L.gate, b.g, T, s, ProductUse::FeedForward);
+        if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
+        gemm(m, L.up, b.u, T, s, ProductUse::FeedForward);
+        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
+    }
+    chunk_residual(m, L.down, b.h, g.n_ff, T, s, ProductUse::FeedForward);
 }
 
 // The block drafter's rope: plain positions over the whole head.
@@ -990,7 +1063,9 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
                                        b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
     }
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq :
+             kernels::nvfp4b::available && L.out.type == kTypeNvfp4Blocks ? b.x8 :
+             wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
 }
 
 }  // namespace

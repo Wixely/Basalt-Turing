@@ -2,7 +2,7 @@
 //
 // A model decides what goes where (its allocations, tiers, homes and spares) and describes it as a LoadPlan: items that
 // each say "these bytes of the file land there", with an optional elementwise conversion on the way.  The Loader moves
-// the bytes: unbuffered reads on a pool of threads, straight into host memory where the destination allows it and
+// the bytes: a pool of threads reads straight into host memory where the destination allows it and
 // through pinned staging with asynchronous copies on per-device streams where it is device memory, so the drive, the
 // bus and the conversion overlap.  Every byte placed adds to the one progress counter and to its destination's share
 // (load_progress.hpp).
@@ -65,8 +65,8 @@ struct LoadItem {
 /// An ordered list of items over a set of files.
 class LoadPlan {
 public:
-    /// A file of the plan: by path, or by a descriptor the caller keeps open (the loader reads around the file cache
-    /// through a descriptor of its own on the same file).
+    /// A file of the plan by path or by a descriptor the caller keeps open.
+    /// Direct reads use a separate descriptor. Turing GPU loads can use the OS cache when the file ranges fit in RAM.
     struct File {
         std::string path;
         int fd = -1;

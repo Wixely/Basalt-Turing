@@ -131,7 +131,9 @@ pass `--basalt-position source` for the position before the target or `--basalt-
 Which models: any model whose session returns head logits (`copy_logits`), which every model in the tree does. The request goes
 through the shared serving loop and the same teacher-forced path as the wikitext gate (`ppl=K`), so the model plugs in nothing of
 its own. The stream is forced token by token, with no drafting. A stream with a token outside the vocabulary, a scored position
-outside the stream, a `score_top` above 256 or an image in the request is refused with an `ERR` line.
+outside the stream or a `score_top` above 256 is refused with an `ERR` line. `GENI score=N` accepts image embeddings when every
+media token is in the prompt; the prompt must end with text. `ppl=K` remains text only. The
+[vision scoring smoke check](turing-vision-score.md) records the first image-backed run.
 
 ## Score a GGUF
 

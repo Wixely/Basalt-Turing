@@ -29,6 +29,8 @@ void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
 void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
                    int64_t width, int64_t ld_gu, void* stream);
+void swiglu_scaled_rows(const float* g, const float* u, const float* sg, const float* su, const int* exponents,
+                        float* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream);
 /// swiglu_scaled without scales, the rows as bf16 [rows][width] (bitwise swiglu_scaled then wgemm::pack).
 void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream);
 /// The SwiGLU of the packs that carry a clamp: h[i] = silu(min(g, limit)) * clamp(u, -limit, limit) (rows x width of g and

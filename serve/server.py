@@ -247,6 +247,16 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
             raise ModelError(f"{a.model}: {e}") from None
+        if a.image_max_tokens is not None:
+            if not cfg.get("vision") or cfg["vision"].get("mode") == "dynamic":
+                raise ModelError("image-max-tokens requires a resident vision encoder")
+            cfg["vision"]["max_tokens"] = a.image_max_tokens
+        if a.image_default_tokens is not None:
+            if not cfg.get("vision") or cfg["vision"].get("mode") == "dynamic":
+                raise ModelError("image-default-tokens requires a resident vision encoder")
+            if a.image_default_tokens > cfg["vision"].get("max_tokens", 4096):
+                raise ModelError("image-default-tokens exceeds image-max-tokens")
+            cfg["vision"]["default_tokens"] = a.image_default_tokens
         if not a.mock_engine:
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
@@ -298,15 +308,6 @@ def tokenizer_of(files: dict):
     types = json.loads(files["token_type.json"])
     pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
     return ST.Tokenizer(tokens, merges, types, pre=pre)
-
-
-def drop_sidecar_vision(cfg: dict) -> None:
-    """Only a sidecar encoder holds VRAM before the first request; `dynamic` encodes inside the engine, which the
-    request loads first anyway."""
-    if not cfg.get("vision") or cfg["vision"].get("mode") == "dynamic":
-        return
-    print(tagged("warning", "lazy loading drops a sidecar image encoder, vision off; --vision dynamic stays on"), flush=True)
-    del cfg["vision"]
 
 
 def engine_echo(engine):
@@ -372,8 +373,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         vision = None
         env = child_env(cfg)
         sampling_defaults = {**sampling_defaults_from_config(cfg), **a.sampling_launch}
-        if a.lazy and not multi:
-            drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
         shown += sampling_items(sampling_defaults) + [x for x in [vision_item(cfg.get("vision"), cfg)] if x]
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
@@ -384,7 +383,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             if mode == "dynamic":
                 vision = EngineVision(cfg["vision"])
             else:
-                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi and not a.lazy)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known

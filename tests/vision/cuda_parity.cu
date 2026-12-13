@@ -101,6 +101,45 @@ double time_ms(F fn, int iters = 20) {
 
 __half to_half(float f) { return __float2half_rn(f); }
 
+void test_half_matrix_input() {
+#if BASALT_CUDA_CC == 75
+    std::printf("BF16 to FP16 matrix input\n");
+    for (size_t count : {size_t(37), size_t(1944) * 4304}) {
+        const auto values = randn(count, 2.f);
+        std::vector<__nv_bfloat16> x(count);
+        for (size_t i = 0; i < count; ++i) x[i] = __float2bfloat16_rn(values[i]);
+        auto* dx = dev(x);
+        auto* dy = dev_empty<__half>(count);
+        launch_bf16_to_fp16(dx, dy, count, 0);
+        CHECK(cudaDeviceSynchronize());
+        const auto y = host(dy, count);
+        size_t mismatches = 0;
+        double diff2 = 0, ref2 = 0;
+        double max_abs = 0, max_rel = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const float ref = __bfloat162float(x[i]);
+            const __half expect = to_half(ref);
+            if (std::memcmp(&expect, &y[i], sizeof(expect))) ++mismatches;
+            const double diff = std::abs((double) __half2float(y[i]) - ref);
+            max_abs = std::max(max_abs, diff);
+            max_rel = std::max(max_rel, diff / std::max(1e-3, (double) std::abs(ref)));
+            diff2 += diff * diff;
+            ref2 += (double) ref * ref;
+        }
+        std::printf("  count=%zu mismatches=%zu max_abs=%.6g max_rel=%.6g rel_L2=%.6g\n",
+                    count, mismatches, max_abs, max_rel, std::sqrt(diff2 / ref2));
+        if (mismatches || max_rel > 5e-4) ++g_fail;
+        if (count > 37) {
+            const double ms = time_ms([&] { launch_bf16_to_fp16(dx, dy, count, 0); });
+            std::printf("  bench BF16-to-FP16 %9.1f us/call  %6.0f GB/s\n", ms * 1e3,
+                        (double) count * 4 / 1e9 / (ms * 1e-3));
+        }
+        cudaFree(dx);
+        cudaFree(dy);
+    }
+#endif
+}
+
 void test_attention() {
     for (const int Dh : {72, 64}) {   // the 1152-wide towers' heads (padded to 80) and the class-token tower's
         const int DPh = Dh == 72 ? 80 : 64, W = H * Dh;
@@ -332,7 +371,10 @@ void test_elementwise() {
 int run_encoder(const char* mmproj, const char* image) {
     std::string err;
     Mmproj mp;
-    if (!mp.open(basalt::core::FileRange(mmproj), err)) { std::printf("%s\n", err.c_str()); return 2; }
+    basalt::core::ModelFile model;
+    const auto range = model.open(mmproj, err) ? model.range("vision/mmproj") : basalt::core::FileRange(mmproj);
+    err.clear();
+    if (!mp.open(range, err)) { std::printf("%s\n", err.c_str()); return 2; }
     std::ifstream f(image, std::ios::binary);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     Image img;
@@ -375,9 +417,10 @@ int run_encoder(const char* mmproj, const char* image) {
     std::vector<double> a(out.begin(), out.end()), r(ref_out.begin(), ref_out.end());
     verdict("final embeddings vs CPU", rel_l2(a, r), 1e-1);
     double mn = 1;
+    const int width = mp.hp().proj;
     for (int t = 0; t < tokens; ++t) {
         double d = 0, na = 0, nb = 0;
-        for (int c = 0; c < 2560; ++c) { d += (double) out[(size_t) t * 2560 + c] * ref_out[(size_t) t * 2560 + c]; na += (double) out[(size_t) t * 2560 + c] * out[(size_t) t * 2560 + c]; nb += (double) ref_out[(size_t) t * 2560 + c] * ref_out[(size_t) t * 2560 + c]; }
+        for (int c = 0; c < width; ++c) { d += (double) out[(size_t) t * width + c] * ref_out[(size_t) t * width + c]; na += (double) out[(size_t) t * width + c] * out[(size_t) t * width + c]; nb += (double) ref_out[(size_t) t * width + c] * ref_out[(size_t) t * width + c]; }
         mn = std::min(mn, d / std::sqrt(na * nb));
     }
     std::printf("  min row cosine %.5f\n", mn);
@@ -495,6 +538,7 @@ int run_video(const char* model, const char* clip) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && !std::strcmp(argv[1], "kernels")) {
+        test_half_matrix_input();
         test_layernorm();
         test_embed_rope_qkv();
         test_elementwise();

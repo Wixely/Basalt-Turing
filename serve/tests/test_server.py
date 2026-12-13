@@ -2965,6 +2965,18 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(self.chat()[0], 200)
         self.assertTrue(mark.exists())
 
+    def test_idle_time_starts_after_a_slow_load(self):
+        self.assertEqual(self.svc.unload(), "unloaded")
+        restart = self.engine.restart
+
+        def finish_old_load():
+            restart()
+            self.svc.last_request_at = time.time() - 60
+
+        self.engine.restart = finish_old_load
+        self.svc.load()
+        self.assertLess(time.time() - self.svc.last_request_at, 2)
+
     def test_vision_encoder_unloads_and_starts_first(self):
         order = []
 
@@ -2989,6 +3001,35 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(self.chat()[0], 200)
         self.assertEqual(order, ["vision", "engine"])             # the encoder first, as at a start
         self.assertTrue(self.svc.vision.alive())
+
+    def test_failed_model_load_releases_vision_encoder(self):
+        class FakeVision:
+            running = False
+            starts = 0
+            stops = 0
+
+            def alive(self):
+                return self.running
+
+            def restart(self):
+                self.running = True
+                self.starts += 1
+
+            def unload(self):
+                self.running = False
+                self.stops += 1
+
+        self.assertEqual(self.svc.unload(), "unloaded")
+        self.svc.vision = FakeVision()
+
+        def fail_restart():
+            raise EngineStartError("model load failed")
+
+        self.engine.restart = fail_restart
+        with self.assertRaisesRegex(EngineStartError, "model load failed"):
+            self.svc.load()
+        self.assertEqual((self.svc.vision.starts, self.svc.vision.stops), (1, 1))
+        self.assertFalse(self.svc.vision.alive())
 
     def test_crashed_vision_sidecar_restarts_for_next_image(self):
         td = Path(tempfile.mkdtemp(prefix="basalt-vision-recover-"))

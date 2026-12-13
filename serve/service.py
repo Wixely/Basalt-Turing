@@ -514,6 +514,8 @@ class Service:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
         except EngineStartError as e:                   # a line, not a traceback
+            if self.vision is not None and hasattr(self.vision, "unload"):
+                self.vision.unload()
             print(f"[server] error: {e}", flush=True)
             if e.log:
                 print(f"[server] engine log: {e.log}", flush=True)
@@ -698,6 +700,7 @@ class Service:
             return
         with self.fifo:
             self.ensure_loaded()
+            self.last_request_at = time.time()
 
     def wait_load(self):
         """Hold the caller until a running load or wake ends, on the same fifo as a request; raises the load's error."""
@@ -1400,15 +1403,26 @@ class Service:
         if not state.startswith("on"):
             _refuse_images("this server cannot read video: " + state[4:].strip())
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, image_max_tokens=None):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
+        if image_max_tokens is None:
+            image_max_tokens = getattr(self.vision, "default_tokens", None)
+        if image_max_tokens is not None:
+            if (isinstance(image_max_tokens, bool) or not isinstance(image_max_tokens, int) or
+                    not 64 <= image_max_tokens <= 4096):
+                raise ValueError("image_max_tokens must be an integer from 64 to 4096")
+            if self.vision is None or getattr(self.vision, "in_engine", False):
+                raise ValueError("image_max_tokens requires a resident vision encoder")
+            if image_max_tokens > getattr(self.vision, "max_tokens", 4096):
+                raise ValueError("image_max_tokens exceeds the encoder's startup limit")
         kwargs = self.thinking_kwargs(kwargs)
         try:
-            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
+            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources,
+                                 image_max_tokens)
         except BaseException:
             if self.embeddings.path:
                 Path(self.embeddings.path).unlink(missing_ok=True)
@@ -1443,7 +1457,7 @@ class Service:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
+    def _prepare(self, messages, tools, kwargs, max_new, force, image_access, image_max_tokens):
         media = media_of(messages)
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
@@ -1455,7 +1469,7 @@ class Service:
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         results, spliced = [], None
         if media:
-            results = self._encode_media(media, images, videos, image_access)
+            results = self._encode_media(media, images, videos, image_access, image_max_tokens)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced)
@@ -1465,7 +1479,7 @@ class Service:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return self._fit(ids, kwargs, max_new)
 
-    def _encode_media(self, media, images, videos, image_access) -> list:
+    def _encode_media(self, media, images, videos, image_access, image_max_tokens) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
         if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
@@ -1503,12 +1517,18 @@ class Service:
                     self.ensure_loaded()
                 try:
                     if not videos:
-                        self.embeddings.path, counts = self.vision.encode(datas)
+                        if image_max_tokens is None:
+                            self.embeddings.path, counts = self.vision.encode(datas)
+                        else:
+                            self.embeddings.path, counts = self.vision.encode(datas, image_max_tokens)
                         return counts
                     jobs = [(item["type"], data, None if item["type"] == "image" else
                              {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
                             for item, data in zip(media, datas)]
-                    self.embeddings.path, results = self.vision.encode_media(jobs)
+                    if image_max_tokens is None:
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    else:
+                        self.embeddings.path, results = self.vision.encode_media(jobs, image_max_tokens)
                     return results
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)

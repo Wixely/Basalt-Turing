@@ -5,10 +5,12 @@ import shutil
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from serve.engine import vision
 from serve.engine.vision import EngineVision, Vision
+from serve.service import Service
 
 SVE = b"sve"
 BUDGET = 64 * len(SVE)
@@ -79,6 +81,50 @@ class VisionCache(unittest.TestCase):
     def readable(self, v, names):
         combined, counts = v.encode(blobs(names))
         return combined.read_bytes() == SVE * len(names) and counts == [7] * len(names)
+
+    def test_resident_cache_separates_image_budgets(self):
+        v = sidecar()
+        seen = []
+
+        def enc(img, out, max_tokens=None):
+            seen.append(max_tokens)
+            out.write_bytes(str(max_tokens).encode())
+            return f"OK {max_tokens or 7} 2 2 5"
+
+        v._enc = enc
+        try:
+            for cap in (512, 1024, 512, None):
+                path, counts = v.encode([b"one image"], cap)
+                self.assertEqual(path.read_bytes(), str(cap).encode())
+                self.assertEqual(counts, [cap or 7])
+                path.unlink()
+            self.assertEqual(seen, [512, 1024, None])
+            self.assertEqual(len(v.cache), 3)
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_request_budget_validation(self):
+        svc = Service.__new__(Service)
+        svc.vision = SimpleNamespace(max_tokens=1024, in_engine=False)
+        svc.embeddings = SimpleNamespace(path=None)
+        for value in (True, 63, 4097, "512", 1025):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                svc.prepare([], None, {}, image_max_tokens=value)
+        svc.vision.in_engine = True
+        with self.assertRaisesRegex(ValueError, "resident vision encoder"):
+            svc.prepare([], None, {}, image_max_tokens=512)
+
+    def test_configured_default_is_used_when_request_omits_cap(self):
+        svc = Service.__new__(Service)
+        svc.vision = SimpleNamespace(max_tokens=1024, default_tokens=512, in_engine=False)
+        svc.embeddings = SimpleNamespace(path=None)
+        svc.image_sources = object()
+        svc.thinking_kwargs = lambda value: value
+        svc._prepare = mock.Mock(return_value="prepared")
+        self.assertEqual(svc.prepare([], None, {}), "prepared")
+        self.assertEqual(svc._prepare.call_args.args[-1], 512)
+        self.assertEqual(svc.prepare([], None, {}, image_max_tokens=1024), "prepared")
+        self.assertEqual(svc._prepare.call_args.args[-1], 1024)
 
     def test_a_scratch_file_the_encoder_still_holds_does_not_fail_the_request(self):
         # Windows refuses the unlink while the encoder has the image open (WinError 32): the file is scratch, so the

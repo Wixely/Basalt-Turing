@@ -23,7 +23,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "image-max-tokens", "image-default-tokens", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -532,6 +532,24 @@ def vision_setting(text: str) -> str:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def image_max_tokens(text: str) -> int:
+    """The resident image encoder's merged-token budget."""
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if not 64 <= value <= 4096:
+        raise argparse.ArgumentTypeError("image-max-tokens must be 64..4096")
+    return value
+
+
+def image_default_tokens(text: str) -> int:
+    try:
+        return image_max_tokens(text)
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError("image-default-tokens must be 64..4096") from None
+
+
 def image_url_host(text: str) -> str:
     """argparse type: HOST or HOST:PORT an image URL from another machine may name."""
     try:
@@ -625,6 +643,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
                          "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
                          "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
+    ap.add_argument("--image-max-tokens", type=image_max_tokens, default=None, metavar="N",
+                    help="largest image in merged tokens for a resident vision encoder (64..4096; default 4096). "
+                         "Smaller images use less GPU memory and may lose detail")
+    ap.add_argument("--image-default-tokens", type=image_default_tokens, default=None, metavar="N",
+                    help="default image budget for a resident encoder (64..image-max-tokens). A request may choose "
+                         "another budget up to the encoder's limit")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
@@ -682,7 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
-    ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
+    ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load the model and any image encoder on first request")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
     ap.add_argument("--model-cache-mib", type=int, default=0, metavar="MIB",

@@ -184,6 +184,10 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        if cfg.get("max_tokens") is not None:
+            args += ["--max-tokens", str(cfg["max_tokens"])]
+        self.max_tokens = cfg.get("max_tokens") or 4096
+        self.default_tokens = cfg.get("default_tokens")
         self._owns_log = owns_log
         if isinstance(log, (str, os.PathLike)):
             log = open(log, "a", encoding="utf-8")
@@ -399,11 +403,12 @@ class Vision:
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
-    def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
+    def encode(self, images: list[bytes], max_tokens: int | None = None) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
         pins = []
         try:
-            encoded = self._encode_pinned(images, pins)
+            encoded = (self._encode_pinned(images, pins, max_tokens) if max_tokens is not None else
+                       self._encode_pinned(images, pins))
             combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
             try:
                 with open(combined, "wb") as f:
@@ -421,12 +426,14 @@ class Vision:
                         del self.pinned[k]
                 self._evict()
 
-    def encode_media(self, jobs: list) -> tuple[Path, list]:
+    def encode_media(self, jobs: list, image_max_tokens: int | None = None) -> tuple[Path, list]:
         """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
         file; return it and per item an image's token count or a video's VideoRows."""
         pins = []
         try:
-            images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
+            image_data = [data for kind, data, _ in jobs if kind == "image"]
+            images = (self._encode_pinned(image_data, pins, image_max_tokens) if image_max_tokens is not None else
+                      self._encode_pinned(image_data, pins))
             parts, k = [], 0
             for kind, data, opts in jobs:
                 if kind == "image":
@@ -506,24 +513,26 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
-        return [self._encode_one(data, pins) for data in images]
+    def _encode_pinned(self, images: list[bytes], pins: list[str], max_tokens: int | None = None) -> list[tuple[bytes, int]]:
+        return [self._encode_one(data, pins, max_tokens) for data in images]
 
-    def _encode_one(self, data: bytes, pins: list[str]) -> tuple[bytes, int]:
+    def _encode_one(self, data: bytes, pins: list[str], max_tokens: int | None = None) -> tuple[bytes, int]:
         rkey = hashlib.sha256(data).hexdigest()[:32]
         raw_keys = getattr(self, "raw_keys", {})
         with self.lock:
             nkey = raw_keys.get(rkey)
             if nkey is not None:
-                blob = self._read_verified(nkey)
+                cache_key = self._image_key(nkey, max_tokens)
+                blob = self._read_verified(cache_key)
                 if blob is not None:
-                    self._pin(nkey, pins)
-                    return blob, self.cache[nkey][1]
+                    self._pin(cache_key, pins)
+                    return blob, self.cache[cache_key][1]
         if nkey is not None:
             data = self.normalize(data)
             key = hashlib.sha256(data).hexdigest()[:32]
         else:
             key = rkey
+        key = self._image_key(key, max_tokens)
         with self.lock:
             self._pin(key, pins)
             blob = self._read_verified(key)
@@ -535,7 +544,7 @@ class Vision:
             img, part, out = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
-                line = self._enc(img, part)
+                line = self._enc(img, part, max_tokens) if max_tokens is not None else self._enc(img, part)
             finally:                                                   # also when the pipe is gone
                 _unlink_quietly(img)
             if not line.startswith("OK"):
@@ -545,13 +554,20 @@ class Vision:
             os.replace(part, out)                                      # published whole: a reader never sees half of it
             return self._remember(key, out, int(line.split()[1]))
 
-    def _enc(self, img: Path, out: Path) -> str:
+    @staticmethod
+    def _image_key(content_key: str, max_tokens: int | None) -> str:
+        if max_tokens is None:
+            return content_key
+        return hashlib.sha256(f"{content_key}:{max_tokens}".encode()).hexdigest()[:32]
+
+    def _enc(self, img: Path, out: Path, max_tokens: int | None = None) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
         if self.proc is None:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENC {img} {out}\n")
+            option = f" max_tokens={max_tokens}" if max_tokens is not None else ""
+            self.proc.stdin.write(f"ENC {img} {out}{option}\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -683,8 +699,10 @@ class EngineVision(Vision):
         """Shutdown: the work folder goes with the embeddings cached in it."""
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], max_tokens: int | None = None) -> list[tuple[bytes, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
+        if max_tokens is not None:
+            raise ValueError("image_max_tokens requires a resident vision encoder")
         keys, datas = [], {}
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
