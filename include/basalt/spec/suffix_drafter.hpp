@@ -23,6 +23,12 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
+    // The anchor occupies one row. A short window can never hold eight proposals.
+    static constexpr bool covers_window(int window, int match, int proposed, double rate) {
+        const int required = window > LONG_ORDER ? LONG_ORDER : window - 1;
+        return window > 1 && match >= 2 * LONG_ORDER && proposed >= required && rate >= 0.90;
+    }
+
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
     void reset();

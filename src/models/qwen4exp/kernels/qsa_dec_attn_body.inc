@@ -68,14 +68,12 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 }
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
-    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+    ::basalt::kernels::shared_copy::load<16>(smem, gmem);
 }
 __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
-    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
+    ::basalt::kernels::shared_copy::load<8>(smem, gmem);
 }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { ::basalt::kernels::shared_copy::wait_all(); }
 
 // Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
 template <int KV_MODE> struct ChunkSmem {
@@ -83,7 +81,8 @@ template <int KV_MODE> struct ChunkSmem {
     static constexpr int ROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 5 || KV_MODE == 6) ? Q4_ROW : HD;
     static constexpr int NS = (KV_MODE == 5 || KV_MODE == 6) ? 1 : NSC;
     alignas(16) unsigned char k[CHUNK][ROW];
-    alignas(16) unsigned char v[CHUNK][ROW];
+    static constexpr bool reuse_k = BASALT_CUDA_CC == 75 && KV_MODE == 0;
+    alignas(16) unsigned char v[reuse_k ? 1 : CHUNK][ROW];
     alignas(16) uint16_t ks[CHUNK][NS];
     alignas(16) uint16_t vs[CHUNK][NS];
     float sp[G][CHUNK];        // scores
@@ -200,11 +199,11 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
             const int c = i / PER, j = i % PER;
             const long long r = sm.row[c];
             if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
-                *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
+                if constexpr (!ChunkSmem<KV_MODE>::reuse_k) *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
             cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
-            cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+            if constexpr (!ChunkSmem<KV_MODE>::reuse_k) cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
         }
         if constexpr (KV_MODE == 1) {
             if (t < 2 * CHUNK) {
@@ -264,6 +263,15 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     }
     __syncthreads();
     // per-head chunk max and exp-sum: warp w handles heads w and w+8
+    if constexpr (ChunkSmem<KV_MODE>::reuse_k) {
+        // Scores have consumed every key. Reuse those rows for values while the softmax runs.
+        for (int i = t; i < CHUNK * PER; i += THREADS) {
+            const int c = i / PER, j = i % PER;
+            const long long r = sm.row[c];
+            const auto* v = reinterpret_cast<const unsigned char*>(pools.v_pool);
+            shared_copy::load_zero<16>(&sm.k[c][j * 16], v + (r < 0 ? 0 : r) * ROW + j * 16, r >= 0);
+        }
+    }
     {
         const bool ok0 = lane < n_here && sm.row[lane] >= 0, ok1 = lane + 32 < n_here && sm.row[lane + 32] >= 0;
         const int h0 = warp, h1 = warp + WARPS;   // heads w and w+8 (the second exists for w < 4)
@@ -300,7 +308,8 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     for (int c = 0; c < CHUNK; ++c) {
         float v0, v1;
         if constexpr (KV_MODE == 0) {
-            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
+            const auto* row = ChunkSmem<KV_MODE>::reuse_k ? sm.k[c] : sm.v[c];
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(row + t * 4));
             v0 = f.x; v1 = f.y;
         } else if constexpr (KV_MODE == 5 || KV_MODE == 6) {
             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
@@ -465,12 +474,10 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma_16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::basalt::kernels::half_mma::f32(d, a[0], a[1], a[2], a[3], b0, b1);
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_async_commit() { ::basalt::kernels::shared_copy::commit(); }
+template <int N> __device__ __forceinline__ void cp_async_wait() { ::basalt::kernels::shared_copy::wait<N>(); }
 
 __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -1149,7 +1156,7 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 // The launch shapes (a row's arithmetic is the same in each): a one-row call takes one row a block with six helper warps
 // and all four tiles of a span staged at once; a wider call two rows a block (one sequence's whole-prefix rows share
 // the tiles), one tile staged ahead.
-constexpr int VNW_ONE = 8, VSTG_ONE = 4;
+constexpr int VNW_ONE = 8, VSTG_ONE = BASALT_CUDA_CC == 75 ? 2 : 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
 template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);

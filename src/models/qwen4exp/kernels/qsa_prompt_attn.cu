@@ -1,3 +1,5 @@
+#include "basalt/kernels/turing_warp.cuh"
+#include "basalt/kernels/shared_copy.cuh"
 // src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 #include <cstdlib>
 #include <cstring>

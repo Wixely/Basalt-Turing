@@ -59,6 +59,16 @@ class SleepControl(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_console_checks_the_selected_model(self):
+        selected = json.dumps({"model": self.svc.model}).encode()
+        stale = b'{"model":"other-model"}'
+        self.assertEqual(self.post("/sleep", stale)[0], 409)
+        self.assertEqual(self.engine.sleeps, 0)
+        self.assertEqual(self.post("/sleep", selected)[0], 200)
+        self.assertEqual(self.post("/wake", stale)[0], 409)
+        self.assertEqual(self.engine.wakes, 0)
+        self.assertEqual(self.post("/wake", selected)[0], 200)
+
     def test_idempotence_and_explicit_wake(self):
         for _ in range(2):
             self.assertEqual(self.post("/sleep"), (200, {"status": "asleep"}))
@@ -151,7 +161,9 @@ class SleepControl(unittest.TestCase):
             self.assertEqual(self.post(path, **{"Content-Type": "text/plain"})[0], 415)
             self.assertEqual(self.post(path, b"[]")[0], 400)
             self.assertEqual(self.post(path, b"{bad")[0], 400)
-            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 409)
+            self.assertEqual(self.post(path, b'{"model":null}')[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other","extra":1}')[0], 400)
             self.assertEqual(self.post(path, b" " * (65536 + 1))[0], 413)
         self.svc.api_key = "test-key"
         for path in ("/sleep", "/wake"):

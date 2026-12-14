@@ -341,7 +341,7 @@ class Router:
                     close()
         self.stop_telemetry()
 
-    def sleep_control(self, wake: bool = False) -> str:
+    def sleep_control(self, wake: bool = False, model: str | None = None) -> str:
         """An external owner takes or returns the GPU between turns; no swap or request may overlap."""
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
@@ -349,6 +349,8 @@ class Router:
             if (self.multi or self.pools) and self.external_sleep is None and self.current is None:
                 return "not loaded"
             svc = self.external_sleep or self.current or self.front
+            if model is not None and model not in svc.served_names():
+                return "model changed"
             self._sleep_control = True
             self._unloading = svc
         try:

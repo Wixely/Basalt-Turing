@@ -1,3 +1,5 @@
+#include "basalt/kernels/turing_warp.cuh"
+#include "basalt/kernels/shared_copy.cuh"
 // src/kernels/cuda/head_topk.cu - see include/basalt/kernels/head_topk.hpp.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: src/ops/linear/topk/fp8/kernel/mma.cuh
@@ -26,13 +28,13 @@ constexpr int kMergeThreads = 256, kMergeItems = 2;
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_ca(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+    shared_copy::load_zero<16>(dst, src, bytes != 0);
 }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+    shared_copy::load<16>(dst, src);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() { shared_copy::commit(); }
+__device__ __forceinline__ void cp_wait_all() { shared_copy::wait<0>(); }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
@@ -43,10 +45,15 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned a
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if BASALT_CUDA_CC == 75
+    unsigned a[]{a0, a1, a2, a3};
+    turing_warp::bf16(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 // larger scores win, ties prefer lower ids; key 0 is below every score/id pair

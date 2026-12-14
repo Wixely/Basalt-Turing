@@ -9,11 +9,87 @@ The binaries, build targets and model packs keep their Basalt names.
 source release.** Start with the [Linux quick start](#linux-quick-start).
 The upstream downloads below target other GPUs.
 
-As of 2026-12-13, **Qwen3.8-27B** runs text generation, speculative decoding
-and image questions on this card. In our [latest comparison](docs/architecture/turing-current-comparison.md),
-Sandstone decoded **64.12 tokens/s** with multi-token prediction (MTP).
-llama.cpp reached **39.23** with the same NVFP4 weights and **51.73**
-with the installed Q4_K_M model.
+The development branch includes the [updated Basalt web console](docs/console.md)
+with text chat, request inspection and a built-in benchmark. The v0.1.0 tag
+still ships the earlier dashboard.
+
+[Linux quick start](#linux-quick-start) · [Quality settings](#quality-settings) ·
+[Text benchmarks](#text-generation) · [256K context](#256k-context) ·
+[Vision benchmarks](#vision) · [Build and settings](#build-and-settings) ·
+[Upstream Basalt](#upstream-basalt)
+
+## What works on the RTX 8000
+
+| Model | Tested on Linux x86-64 | Build target |
+| --- | --- | --- |
+| Qwen3.8-27B | Text and chat, multi-token prediction (MTP), image questions and image checkpoint reuse. A separate text benchmark processed nearly 256K input tokens. | `qwen35` |
+| [Qwen4-35B-A3B](docs/sandstone-qwen4.md) | Experimental text and image question answering. The tests used a 4,096-token context and drafting off. | `qwen4exp` |
+
+Qwen3.8 vision uses a [separate opt-in API](docs/architecture/turing-vision-opt-in.md)
+with one request at a time. The [Turing backend notes](docs/architecture/turing.md)
+cover the GPU dense path and host embeddings. The [precision checks](docs/precision/turing-prompt-half.md)
+include 25,500 scored Qwen3.8 text positions against BF16 and report
+the numerical outliers and changes in greedy output.
+
+Blackwell remains the reference implementation. The Turing port has been
+tested on this Linux RTX 8000. Windows and other Turing cards are outside
+that test coverage.
+
+## Quality settings
+
+### Qwen4 text reasoning
+
+For arithmetic, code and other tasks where the answer needs a reasoning
+step, set `"reasoning_effort": "low"` on the chat request. The test
+allowed `"max_tokens": 512` so there was room for the reasoning and the
+answer. For simple extraction or short replies, keep thinking off when
+latency matters.
+
+| Sandstone Qwen4, 30 short questions | Correct answer | Exact format | Median native request |
+| --- | ---: | ---: | ---: |
+| Thinking off, 32-token cap | 25/30 | 20/30 | 141 ms |
+| Low-effort thinking, 512-token cap | 30/30 | 29/30 | 388 ms |
+
+Retrying the five misses with thinking off and a 128-token cap fixed
+one truncated answer. Low-effort thinking fixed the remaining four and
+kept the other 25 answers correct. The median rose from 3.5 to 23 generated
+tokens. These are short, hand-scored questions. The
+[Qwen4 notes](docs/sandstone-qwen4.md#text-accuracy-and-reasoning) give the
+settings and comparison with llama.cpp and Seppia.
+
+### Document images
+
+Use about 512 image tokens for routine images and try 1,024 for fine print
+or dense tables. On ten DocVQA pages, raising the budget recovered two
+Qwen3.8 transcription errors and gave the requested form of another answer.
+Qwen4 recovered one exact match and correctly named another answer with
+extra explanation.
+
+| Sandstone model | ~512 image tokens | ~1,024 image tokens |
+| --- | ---: | ---: |
+| Qwen3.8-27B | 6/10 · 1.06 s | 9/10 · 1.60 s |
+| Qwen4-35B-A3B | 7/10 · 1.24 s | 8/10 · 1.98 s |
+
+Scores use exact match after case and whitespace normalization. Times
+are median complete HTTP responses after warm-up.
+
+- **Qwen3.8 resident vision.** Start the encoder with
+  `--image-max-tokens 1024 --image-default-tokens 512`. Set the top-level
+  request field `"image_max_tokens": 1024` when the document needs more detail.
+  See the [vision API setup](docs/architecture/turing-vision-opt-in.md).
+- **Qwen4 dynamic vision.** Start with `--vision dynamic --prefill 3072`.
+  The encoder borrows expert-cache space reserved by the prefill
+  allocation. The dynamic encoder takes the size from the input image.
+  Resize while preserving its aspect ratio to about 0.52 or 1.05
+  megapixels for the budgets above. See the [tested Qwen4 setup](docs/sandstone-qwen4.md#vision-on-turing).
+
+## How fair is the llama.cpp comparison?
+
+### Qwen3.8 benchmark setup
+
+In the [Qwen3.8 comparison](docs/architecture/turing-current-comparison.md),
+Sandstone decoded **64.12 tokens/s** with MTP. llama.cpp reached **39.23**
+with the same NVFP4 weights and **51.73** with the installed Q4_K_M model.
 
 | Warm decode, tokens/s | Sandstone NVFP4 | llama.cpp NVFP4 | llama.cpp Q4_K_M |
 | --- | ---: | ---: | ---: |
@@ -25,26 +101,8 @@ and 32 output tokens each. Sandstone used the optional 512-row text build.
 With identical weights the lead was **63.5% with MTP** and **13.6% without**.
 Three of four outputs matched in each mode. On those three the leads
 were 52.9% and 13.5%. The near-256K result below comes from an earlier build.
-
-[Text](#text-generation) · [256K context](#256k-context) · [Vision](#vision) ·
-[Build and settings](#build-and-settings) · [Upstream Basalt](#upstream-basalt)
-
-## What works on the RTX 8000
-
-| Area | Tested scope |
-| --- | --- |
-| Text | Native generation, completions, streaming and chat. The [Turing backend](docs/architecture/turing.md) uses GPU dense matrices and host embeddings. |
-| Speculative decoding | Qwen's built-in multi-token prediction (MTP) with FP16 K/V. Sandstone counts the current token in its verification width. `--spec 3` allows up to two drafts. |
-| Long context | A 262,144-token allocation with 261,880 input tokens and 256 generated tokens. Long-range recall and answer quality remain open. |
-| Vision | GPU image encoder, document and photo questions, and image checkpoint reuse. The [opt-in service](docs/architecture/turing-vision-opt-in.md) runs one request at a time. |
-| Quality | [Kernel checks](docs/architecture/turing-engine.md) and [25,500 scored text positions against BF16](docs/precision/turing-prompt-half.md). The short prefixes bypass the wide prompt path. A separate diagnostic found numerical outliers. Some greedy outputs changed. |
-
-The tested model uses the `qwen35` build target. Other Turing cards, other
-models, Windows execution and the Blackwell runtime haven't been verified
-for this port. Blackwell remains the reference implementation. The upstream
-model list and installation instructions appear [below](#upstream-basalt).
-
-## How fair is the llama.cpp comparison?
+Sandstone counts the current token in its verification width, so
+`--spec 3` permits up to two drafts.
 
 The tests compare Qwen3.8-27B on the same GPU at **250 W**. Sandstone
 uses a QUASAR NVFP4 pack. For the 32- and 64-token comparisons we repacked those
@@ -59,6 +117,15 @@ The main text tables and NVFP4 comparison used ABBA order. In a separate
 experimental Sandstone trailed by 10.4%. That test and the earlier 30-page
 vision comparison ran once per configuration. The latest eight-page
 vision comparison used ABBA order.
+
+### Qwen4 benchmark setup
+
+Across six warm 32-token requests with drafting off, Sandstone reached
+**79.27 tokens/s** with NVFP4 and llama.cpp reached **73.71** with
+UD-Q4_K_M. Both received the same token IDs. The results include the
+effect of using different weight quantizations. Qwen4 accuracy and
+vision used separate workloads.
+See the [Qwen4 build and benchmark notes](docs/sandstone-qwen4.md).
 
 ## Text generation
 
@@ -132,6 +199,10 @@ versus 1,124.04 s. The Sandstone build also changed between tests.
 
 ## Vision
 
+The [quality settings](#document-images) show the speed and accuracy
+trade-off when increasing the image budget on both Qwen3.8 and Qwen4.
+The historical comparisons below use Qwen3.8-27B.
+
 On 2026-12-13 the [deployed vision service](docs/architecture/turing-current-comparison.md#deployed-vision-service)
 averaged **999 ms per answer** versus **1,311 ms for llama.cpp Q4_K_M**
 on eight DocVQA pages. Sandstone took **23.8% less time** and finished
@@ -183,11 +254,14 @@ Other checks show why task and resolution matter.
 - On [three TextVQA photos](docs/architecture/turing-vision-textvqa10.md#fused-prompt-build-against-installed-llamacpp)
   an earlier fused build took 30.16% less time but scored 2/3 versus 3/3.
 - On [ten selected difficult documents](docs/precision/turing-vision-fusion-quality.md#high-resolution-document-check)
-  Sandstone scored 5/10 at 512 image tokens and 9/10 at 1,024. For fine
-  print, try `"image_max_tokens": 1024`. The 512-token comparison covers
-  short answers. llama.cpp warns that grounding tasks need at least 1,024.
+  Sandstone scored 5/10 at 512 image tokens and 9/10 at 1,024. The
+  ten-page quality settings comparison above uses a different selection.
 
 ## Linux quick start
+
+This quick start installs the tagged Qwen3.8 build. For Qwen4, use the
+development branch and [build the experimental target](docs/sandstone-qwen4.md#reproduce-the-build)
+in a separate checkout.
 
 Use an x86-64 Linux host with a Quadro RTX 8000, a compatible NVIDIA
 driver, CUDA Toolkit 13.0, GCC 13, CMake 3.24 or newer, Ninja, Git and

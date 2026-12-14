@@ -14,10 +14,7 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 
 // m16n8k16 with f16 inputs and FP32 accumulation.
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    ::basalt::kernels::half_mma::f32(c, a[0], a[1], a[2], a[3], b[0], b[1]);
 }
 
 // Two int8 codes (low byte first) as an exact half2: 1024 + (c + 128) built in the mantissa, minus 1152.
@@ -421,7 +418,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 // registers. Warps never sync during the loop; one merge at the end combines the four partial softmaxes. Each warp
 // gathers its own tiles with cp.async into a private double-buffered stage.
 constexpr int TILE = 16;                   // cells per warp tile
-constexpr int NWARP = THREADS / 32;
+constexpr int WARP_THREADS = BASALT_CUDA_CC == 75 ? 64 : THREADS;
+constexpr int NWARP = WARP_THREADS / 32;
 constexpr int QROW = HD * 2;               // bytes of one FP16 q row
 constexpr int KROW = HD;                   // bytes of one int8 K or V row
 constexpr int HALF_BYTES = TILE * KROW + TILE * 8;   // int8 K (or V) codes, then their scales (4 halves a cell)
@@ -468,21 +466,16 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
 }
 template <int BYTES>
 __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
-    const unsigned sa = smem_addr(smem);
-    if constexpr (BYTES == 16) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
-    } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 8 : 0));
-    }
+    ::basalt::kernels::shared_copy::load_zero<BYTES>(smem, gmem, valid);
 }
 __device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::);
+    ::basalt::kernels::shared_copy::commit();
 }
 __device__ __forceinline__ void cp_async_wait1() {
-    asm volatile("cp.async.wait_group 1;\n" ::);
+    ::basalt::kernels::shared_copy::wait<1>();
 }
 __device__ __forceinline__ void cp_async_wait0() {
-    asm volatile("cp.async.wait_group 0;\n" ::);
+    ::basalt::kernels::shared_copy::wait<0>();
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;
@@ -526,7 +519,7 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
 // GATE: the output gated by sigmoid of q_full's gate half and rounded to FP16 bits (gate_attn's expression) into o16, in
 // place of the fp32 rows in attn.
 template <bool F16, bool GATE>
-__global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(WARP_THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
@@ -551,12 +544,13 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     // q: power-of-two prescale over all 12 heads (keeps the FP16 products in range), then FP16 rows in k-step order;
     // rows 12..15 are zero.
     float qm = 0.0f;
-    for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
+    for (int i = t; i < G * HD; i += WARP_THREADS) qm = fmaxf(qm, fabsf(q[i]));
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
     __syncthreads();
-    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    qm = fmaxf(S.qmax[0], S.qmax[1]);
+    if constexpr (NWARP == 4) qm = fmaxf(qm, fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
@@ -852,7 +846,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         __syncthreads();
-        for (int i = t; i < G * PD / 4; i += THREADS) {
+        for (int i = t; i < G * PD / 4; i += WARP_THREADS) {
             const int r = i / (PD / 4), dl = (i % (PD / 4)) * 4;
             float L = 0.0f;
             float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -902,7 +896,7 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_warp_kernel<F16, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_warp_kernel<F16, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), WARP_THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, GATE ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
             GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr);

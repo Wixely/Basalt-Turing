@@ -1,3 +1,5 @@
+#include "basalt/kernels/turing_warp.cuh"
+#include "basalt/kernels/shared_copy.cuh"
 // src/models/qwen4exp/kernels/qsa_prompt_union.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 //
 // Query-tile block-union sparse GQA for the prompt path, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
@@ -85,16 +87,16 @@ __device__ __forceinline__ void rowq_emit(const RowQ& rq, const uint16_t* o16, i
 __device__ __forceinline__ int swz(int row, int col) { return col ^ ((row & 7) << 3); }   // halves
 __device__ __forceinline__ unsigned saddr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(saddr(dst)), "l"(src));
+    ::basalt::kernels::shared_copy::load<16>(dst, src);
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(saddr(dst)), "l"(src));
+    ::basalt::kernels::shared_copy::load<8>(dst, src);
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
+    ::basalt::kernels::shared_copy::load<4>(dst, src);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() { ::basalt::kernels::shared_copy::commit(); }
+__device__ __forceinline__ void cp_wait0() { ::basalt::kernels::shared_copy::wait<0>(); }
 __device__ __forceinline__ void ldsm_x2(unsigned& a, unsigned& b, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
 }
@@ -109,10 +111,7 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned* r, unsigned addr) {
                  : "r"(addr));
 }
 __device__ __forceinline__ void mma(float* c, const unsigned* a, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::basalt::kernels::half_mma::f32(c, a[0], a[1], a[2], a[3], b0, b1);
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;
@@ -545,9 +544,10 @@ __global__ void __launch_bounds__(256, 1)
 template <bool Q8>
 struct SplitSmem {
     static constexpr int N = 64;
+    static constexpr bool reuse_k = !Q8 && BASALT_CUDA_CC == 75;
     union {
         struct {
-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
+            alignas(16) uint16_t dec[Q8 || reuse_k ? N * 256 : 2 * N * 256];
             alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
             alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
         } c;
@@ -649,7 +649,7 @@ __global__ void __launch_bounds__(256, 2)
             }
         } else {
             const uint16_t* pool = key ? p.k_pool : p.v_pool;
-            uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+            uint16_t* base = s.c.dec + (key || S::reuse_k ? 0 : N * 256);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int k = slice * 8 + j, row = first_key + k, d = lane * 8;
@@ -703,7 +703,7 @@ __global__ void __launch_bounds__(256, 2)
         pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
         expand(slice);   // each D warp decodes the K half it staged and reads
         __syncwarp();   // ... and only then stages V's codes over that half
-        stage(false, rows);
+        if constexpr (!S::reuse_k) stage(false, rows);
         cp_commit();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -733,12 +733,16 @@ __global__ void __launch_bounds__(256, 2)
         // each D warp decodes V into the partner's half: the only bytes of it still read are the partner's logits,
         // which this warp has just read
         __syncwarp();
+        if constexpr (S::reuse_k) {
+            pair_sync();
+            stage(false, rows);
+        }
         expand(slice ^ 1);
         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
+        const uint16_t* vs = s.c.dec + (Q8 || S::reuse_k ? 0 : N * 256);
         if (start + N < end) {
             rows = make_row(a_cell, a_page);
-            stage(true, rows);
+            if constexpr (!S::reuse_k) stage(true, rows);
             cp_commit();
             a_cell = c2;
             a_page = load_page(a_cell);
@@ -784,6 +788,10 @@ __global__ void __launch_bounds__(256, 2)
             const int d = (slice * 8 + n) * 16 + ((lane >> 3) & 1) * 8;
             ldsm_x4_t(vf, saddr(vs + r * 256 + swz(r, d)));
             mma(acc[n], vf, pf[0], pf[1]);
+        }
+        if constexpr (S::reuse_k) {
+            pair_sync();
+            if (start + N < end) stage(true, rows);
         }
     }
     cp_wait0();

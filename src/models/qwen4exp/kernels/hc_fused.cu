@@ -1350,6 +1350,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     }
 }
 
+#if BASALT_CUDA_CC != 75
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
 // [form: the 8-bit copies, the int8-row form][bench stamps][T - 1]
@@ -1366,6 +1367,7 @@ constexpr KernelFn kKernels[2][2][MAXT] = {
 unsigned long long* g_dbg = nullptr;
 int g_slot = 0;
 #endif
+#endif
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
@@ -1377,6 +1379,7 @@ unsigned hc_fused_pub_arrivals() { return NRT; }
 
 namespace {
 
+#if BASALT_CUDA_CC != 75
 // ---------------------------------------------------------------- a wide window in the int8-row form
 // More tokens than a tile: the read's stages as kernels over the whole window, each token's arithmetic the fused read's
 // (cn_x, the int8-row chains, cn_lo's, the up epilogue's), so a token's outputs are the same bits as in a tile.
@@ -1699,6 +1702,7 @@ const DevInfo& dev_info() {
     return d;
 }
 
+#endif
 #ifndef HC_FUSED_READ
 // 8-bit copies: q = round(w / s) in [-127, 127], s = f16(absmax / 127) per G8 consecutive values of a row; a row's
 // `gpr` scales start every `srow` f16 (a multiple of 8: 16-byte aligned runs).  `err` (optional): the sums of w^2
@@ -1900,6 +1904,18 @@ size_t hc8_bytes() {
 }
 #endif
 
+#if BASALT_CUDA_CC == 75
+#ifndef HC_FUSED_VARIANT
+bool hc_fused_supported() { return false; }
+void hc_fused_init() {}
+void hc_fused_set_debug(unsigned long long*) {}
+void hc_fused_read(const HcFusedArgs& a, void* stream) {
+    if (a.n_embd == 2048 && hc_fp8_mix_read(a, stream)) return;
+    basalt::log::error("basalt", "Turing requires the 2048-wide FP8 hyper-connection weights");
+    std::abort();
+}
+#endif
+#else
 #ifdef HC_FUSED_VARIANT
 bool hc_fused_supported_a3b() { return dev_info().ok; }
 void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
@@ -2204,5 +2220,6 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
 }
 #endif
 
+#endif
 #endif
 }  // namespace basalt::kernels

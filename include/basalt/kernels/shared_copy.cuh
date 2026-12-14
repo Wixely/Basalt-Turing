@@ -41,6 +41,11 @@ __device__ __forceinline__ void commit() {
     asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
 }
+template <int Pending> __device__ __forceinline__ void wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" :: "n"(Pending) : "memory");
+#endif
+}
 __device__ __forceinline__ void wait_all() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_all;" ::: "memory");

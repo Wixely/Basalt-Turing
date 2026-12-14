@@ -1,3 +1,5 @@
+#include "basalt/kernels/turing_warp.cuh"
+#include "basalt/kernels/shared_copy.cuh"
 // src/models/qwen4exp/kernels/qsa_select.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp.
 #include <cstdlib>
 #include <cstring>
@@ -170,15 +172,35 @@ constexpr int TC_QS = IDX_HEADS * IDX_DIM + 4;   // query row stride in floats
 constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    return (__float_as_uint(x) + 0x1000u) & 0xffffe000u;
+#else
     uint32_t r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
     return r;
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int col = (lane % 4) * 2;
+        const float u = __shfl_sync(~0u, __uint_as_float(a[2 * (k / 4)]), lane / 4 * 4 + k % 4);
+        const float v = __shfl_sync(~0u, __uint_as_float(a[2 * (k / 4) + 1]), lane / 4 * 4 + k % 4);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float w = __shfl_sync(~0u, __uint_as_float(b[k / 4]), (col + j) * 4 + k % 4);
+            c[j] = fmaf(u, w, c[j]);
+            c[j + 2] = fmaf(v, w, c[j + 2]);
+        }
+    }
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled, int64_t ps,
@@ -308,15 +330,23 @@ constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (c
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    return ::basalt::kernels::turing_warp::pair(lo, hi);
+#else
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+#endif
 }
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    ::basalt::kernels::half_mma::f32(c, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,

@@ -5,11 +5,13 @@
 // (each expert's rows padded to whole tiles), so a tile's codes and scales are one contiguous, bank-swizzled run.
 #pragma once
 
+#include "basalt/core/cuda_cc.hpp"
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::prefill::fp4 {
 
+inline constexpr bool kNative = core::kCudaCC >= 120;
 constexpr int kTileTokens = 64;
 constexpr int kMaxExperts = 16;   // experts per launch
 

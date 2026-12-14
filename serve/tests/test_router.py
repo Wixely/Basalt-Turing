@@ -21,7 +21,7 @@ from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
-APP_JS = (TEMPLATE.parent / "web" / "app.js").read_text(encoding="utf-8")
+TOPBAR_JS = (TEMPLATE.parent / "web" / "topbar.js").read_text(encoding="utf-8")
 MSGS = [{"role": "user", "content": "hi"}]
 ROUTES = {"/v1/chat/completions": {"messages": MSGS, "max_tokens": 64},
           "/v1/messages": {"messages": MSGS, "max_tokens": 64},
@@ -742,8 +742,9 @@ class Page(Base):
         return {m["id"]: m for m in self.get("/metrics")[1]["models"]}[name]["status"]["value"]
 
     def test_the_page_posts_routes_and_reads_values_the_server_has(self):
-        picker, unload = (APP_JS.split(f"function {f}")[1].split("\n}\n")[0] for f in ("drawModels", "unloadView"))
-        self.assertEqual(set(re.findall(r'control\("([^"]+)"', APP_JS)), {"v1/load", "v1/unload"})
+        row = TOPBAR_JS.split("function rowView")[1].split("\n  }\n")[0]
+        clicks = TOPBAR_JS.split("function onClick")[1].split("\n  }\n")[0]
+        self.assertEqual(set(re.findall(r'"(v1/load|v1/unload|sleep|wake)"', clicks)), {"v1/load", "v1/unload", "sleep", "wake"})
         self.engines["B"].fail = "boom"
         self.assertEqual(self.post("/v1/load", {"model": "B"})[0], 503)
         seen = {self.status("A"), self.status("B")}             # unloaded, failed
@@ -752,8 +753,8 @@ class Page(Base):
             self.assertEqual(status, 200, body)
             self.assertEqual(self.status("A"), after, path)
             seen.add(after)
-        posts = set(re.findall(r'\bv === "(\w+)"', picker)) | set(re.findall(r'status\.value === "(\w+)"', unload))
-        self.assertEqual(posts, seen)                           # the values a row loads at and the button unloads at
+        read = set(re.findall(r'\bst === "(\w+)"', row))
+        self.assertEqual(read - {"loading"}, seen)              # the values a row loads and unloads at, and a swap's loading
 
 
 class ThirdModel(Base):

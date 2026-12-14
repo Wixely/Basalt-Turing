@@ -28,6 +28,7 @@ static bool draft_cost_on() {
 
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
+    int skipped_match = 0, skipped_proposals = 0;
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
@@ -319,8 +320,11 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
         const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+        if (basalt::spec::SuffixDrafter::covers_window(s.max_window(), m, k, bpolicy->lookup_rate(m))) {
             w.want = 0;
+            w.skipped_match = m;
+            w.skipped_proposals = k;
+        }
     }
     w.drafting = false;
     return true;
@@ -429,6 +433,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     if (!basalt::core::diagnostics().draft_log.empty()) {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
         if (f != nullptr) {
+            if (w.skipped_match)
+                std::fprintf(f, "K %d %d %d\n", w.skipped_match, w.skipped_proposals, s.max_window());
             const auto msd = [](Clock::time_point x, Clock::time_point y) {
                 return std::chrono::duration<double, std::milli>(y - x).count();
             };

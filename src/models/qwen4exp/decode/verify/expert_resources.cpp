@@ -30,6 +30,7 @@
 namespace basalt::core {
 
 bool Verifier::tile_layer(int64_t l) const {
+    if constexpr (BASALT_CUDA_CC == 75) return false;  // The resident tile kernels require TMA.
     if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;

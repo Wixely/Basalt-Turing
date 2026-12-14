@@ -141,7 +141,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
+        if (BASALT_CUDA_CC != 75 && v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
             const auto& f = lay.fmt[(size_t) l];
             basalt::kernels::moe::Experts ex;
             ex.n_expert = (int) g.n_expert;

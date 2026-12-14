@@ -20,6 +20,7 @@ from serve.api import responses as responses_api
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
+from serve.docs_api import DocsError, INDEX as DOCS_INDEX
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
@@ -487,7 +488,7 @@ def make_handler(target: Service | Router):
             if path.startswith("/web/"):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml", ".png": "image/png"}
+                         ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp"}
                 f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
@@ -501,17 +502,18 @@ def make_handler(target: Service | Router):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path == "/api-monitor":                      # the page is inert without the data, so it needs no key
-                body = (ROOT / "serve" / "web" / "monitor.html").read_bytes()
+            if path in ("", "/api-monitor"):
+                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)
@@ -547,6 +549,16 @@ def make_handler(target: Service | Router):
                         self._json(404, {"error": {"message": "model not found"}})
                     else:
                         self._json(200, router.metrics(shown))
+            elif path in ("/api/docs/search", "/api/docs/read"):
+                if not self._authorized():
+                    return
+                q = parse_qs(urlsplit(self.path).query)
+                try:
+                    if path == "/api/docs/search":
+                        return self._json(200, {"results": DOCS_INDEX.search(q.get("q", [""])[0])})
+                    return self._json(200, DOCS_INDEX.read(q.get("path", [""])[0], q.get("section", [None])[0]))
+                except DocsError as e:
+                    return self._json(e.status, {"error": {"message": e.message}})
             elif path == "/api/logs":
                 if self._authorized():
                     self._logs()
@@ -556,13 +568,6 @@ def make_handler(target: Service | Router):
             elif path == "/api/state/stream":
                 if self._authorized():
                     stream_state(self, self.server.ui_state)
-            elif path == "":
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
@@ -663,10 +668,10 @@ def make_handler(target: Service | Router):
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path in ("/sleep", "/wake"):
-                    if req:
-                        raise ValueError("send an empty JSON object")
-                    result = router.sleep_control(wake=path == "/wake")
-                    code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
+                    if req and (set(req) != {"model"} or not isinstance(req["model"], str) or not req["model"]):
+                        raise ValueError("send an empty JSON object or a model name")
+                    result = router.sleep_control(wake=path == "/wake", model=req.get("model"))
+                    code = (200 if result in ("asleep", "awake") else 409 if result in ("busy", "model changed")
                             else 501 if result == "unsupported" else 503)
                     self._json(code, {"status": result})
                     return

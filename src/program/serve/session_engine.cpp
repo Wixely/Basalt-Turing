@@ -1061,8 +1061,11 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+            if (basalt::spec::SuffixDrafter::covers_window(max_window(), pre_match, pre_k, rt_.policy->lookup_rate(pre_match))) {
+                if (draft_log_ != nullptr) {
+                    std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
+                    std::fflush(draft_log_);
+                }
                 after_launch();
                 return true;
             }

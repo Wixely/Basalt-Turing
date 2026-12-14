@@ -377,6 +377,61 @@ void long_decode() {
     std::printf("long_decode_hash=%016llx failures=%d\n", (unsigned long long)hash, failures);
 }
 
+// Four rows at six queries per KV head cross the 16-query tile boundary.
+void wide_decode() {
+    constexpr int capacity = 16384, rows = 4, pos = capacity - rows;
+    std::mt19937 rng(173);
+    std::vector<float> q(rows * Width);
+    std::vector<uint16_t> k(capacity * KV), v(capacity * KV);
+    for (auto& x : q) x = (int(rng() % 2049) - 1024) / 1024.f;
+    for (auto& x : k) x = half_bits((int(rng() % 2049) - 1024) / 1024.f);
+    for (auto& x : v) x = half_bits((int(rng() % 2049) - 1024) / 1024.f);
+    DeviceBuffer<float> dq(q.size() + 1), out(q.size()), scratch(gqa_decode_scratch_floats(capacity, rows, NH));
+    DeviceBuffer<uint16_t> dk(k.size()), dv(v.size());
+    dq.put(q);
+    dk.put(k);
+    dv.put(v);
+    const auto run = [&](int start, int count, int offset) {
+        gqa_decode_attn(dq.p + start * Width + offset, dk.p, dv.p, NH, NK, pos + start, count, scratch.p,
+                        capacity, out.p, nullptr);
+        return out.get();
+    };
+    // The first two-tile launch can occur during graph capture.
+    cuda_check(cudaDeviceSynchronize());
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    gqa_decode_attn(dq.p, dk.p, dv.p, NH, NK, pos, rows, scratch.p, capacity, out.p, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph));
+    cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    cuda_check(cudaGraphLaunch(executable, stream));
+    cuda_check(cudaStreamSynchronize(stream));
+    const auto full = out.get();
+    cuda_check(cudaGraphExecDestroy(executable));
+    cuda_check(cudaGraphDestroy(graph));
+    cuda_check(cudaStreamDestroy(stream));
+    uint64_t hash = 14695981039346656037ull;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(full.data());
+    for (size_t i = 0; i < full.size() * sizeof(float); ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    if (hash != 0xa9c9503e590eb1a3ull) ++failures;
+    Error error;
+    for (int i = 0; i < rows; ++i) {
+        const auto cpu = reference(q.data() + i * Width, k, v, pos + i + 1);
+        const auto single = run(i, 1, 0);
+        for (int j = 0; j < Width; ++j) error.add(full[i * Width + j], cpu[j], 1e-3);
+        if (std::memcmp(single.data(), full.data() + i * Width, Width * sizeof(float))) ++failures;
+    }
+    cuda_check(cudaMemcpy(dq.p + 1, q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    for (int n : {1, 2, 3, 4}) {
+        const auto shifted = run(0, n, 1);
+        if (std::memcmp(shifted.data(), full.data(), n * Width * sizeof(float))) ++failures;
+    }
+    error.print("wide_decode");
+    std::printf("wide_decode_hash=%016llx failures=%d\n", (unsigned long long)hash, failures);
+}
+
 void long_prompt() {
     constexpr int capacity = 32768, rows = 4096;
     std::mt19937 rng(1731);
@@ -662,6 +717,7 @@ int main(int argc, char **argv) {
     graph(f);
     boundaries(f);
     long_decode();
+    wide_decode();
     long_prompt();
     std::printf("failures=%d\n", failures);
     return failures ? 1 : 0;
