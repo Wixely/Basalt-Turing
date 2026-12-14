@@ -1,0 +1,69 @@
+name: Turing CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: turing-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Linux sm_75 (${{ matrix.model }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: qwen35
+            prompt_480: "ON"
+            ffn_cache: "ON"
+          - model: qwen4exp
+            prompt_480: "OFF"
+            ffn_cache: "OFF"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: "13.0.2"
+          cache-key: turing-${{ matrix.model }}-ubuntu-24.04
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-turing -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CUDA_ARCHITECTURES=75
+          -DBASALT_MODELS=${{ matrix.model }}
+          -DBUILD_TESTING=OFF
+          -DBASALT_PYTHON_ENV=OFF
+          -DSANDSTONE_TURING_VISION_FP16=ON
+          -DSANDSTONE_TURING_PROMPT_480=${{ matrix.prompt_480 }}
+          -DSANDSTONE_TURING_FFN_CACHE=${{ matrix.ffn_cache }}
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build-turing --target basalt basalt-vision --parallel "$(nproc)"
+
+      - name: Check CLI startup
+        run: |
+          bin/basalt --version
+          bin/basalt-vision --help
