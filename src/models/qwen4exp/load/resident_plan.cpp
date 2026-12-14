@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
@@ -212,6 +213,13 @@ int resident_plan(Context& context) {
             if (slot < first) stage_held.push_back(pr);
             else stage_lent_bytes += basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second);
         }
+    }
+    // The encoder borrows from the main cache independently of the prompt chunk size.
+    if (o.vision_in_engine && o.serve && xcache.slots() > 0) {
+        const int tokens = (int) std::min<int64_t>(o.max_context, vision_geometry().max_tokens);
+        const int64_t k = serve_loans::cache_slots_for(xcache, context.vis_enc->arena_bytes(tokens));
+        const int64_t first = std::max<int64_t>(0, xcache.slots() - k);
+        lend_from = lend_from >= 0 ? std::min(lend_from, first) : first;
     }
     // the elastic KV's tail keeps its experts in RAM too (a slot lent to the KV becomes a CPU miss read from RAM),
     // below it the prompt path's lend region as before: the RAM decides how far down that goes, as it does today
