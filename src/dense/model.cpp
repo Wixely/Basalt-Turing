@@ -597,7 +597,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, 
         const core::OnDevice on(m.dev);
         if (!m.ensure_chunk(err)) return false;
         const uint64_t room = pool_room(m, reserve);
-        const uint64_t full = m.o.kv_pool ? m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context : 0;
+        const uint64_t full = m.o.kv_pool ? pool_conv_bytes(first, m.o.max_context) : 0;
         constexpr uint64_t headroom = 512ull << 20;
         constexpr uint64_t cache_limit = 8ull << 30;
         const uint64_t cap = room > full + headroom ? std::min(cache_limit, room - full - headroom) : 0;
