@@ -1,0 +1,63 @@
+name: Sandstone container images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandstone-images
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    name: Publish ${{ matrix.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: qwen35
+            model: qwen35
+          - tag: qwen4
+            model: qwen4exp
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set image name
+        env:
+          IMAGE_TAG: ${{ matrix.tag }}
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$IMAGE_TAG" >> "$GITHUB_ENV"
+
+      - name: Build Turing image
+        env:
+          BASALT_MODELS: ${{ matrix.model }}
+        run: |
+          docker build --platform linux/amd64 \
+            --build-arg CMAKE_CUDA_ARCHITECTURES=75 \
+            --build-arg BASALT_MODELS="$BASALT_MODELS" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE" .
+
+      - name: Check packaged entry points
+        run: |
+          docker run --rm --network none --entrypoint basalt "$IMAGE" --version
+          docker run --rm --network none --entrypoint basalt-vision "$IMAGE" --help
+          docker run --rm --network none "$IMAGE" --help
+
+      - name: Publish and inspect registry manifest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker buildx imagetools inspect "$IMAGE"

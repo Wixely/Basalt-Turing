@@ -356,8 +356,16 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 ## Docker
 
-Build from the repository root. The default image targets the RTX 8000
-(Turing, `sm_75`) with Qwen3.8 text and FP16 vision.
+The [Sandstone container package](https://github.com/Wixely/Basalt-Turing/pkgs/container/basalt-turing)
+provides Linux x86-64 images for the RTX 8000 (Turing, `sm_75`).
+
+```sh
+docker pull ghcr.io/wixely/basalt-turing:qwen35
+docker pull ghcr.io/wixely/basalt-turing:qwen4
+```
+
+You can also build from the repository root. The default image has Qwen3.8
+text and FP16 vision.
 
 ```sh
 docker build -t sandstone:qwen35 .
@@ -374,7 +382,7 @@ config's `model` to the path inside the container (for example
 
 ```sh
 docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
-  -v "$PWD/docker-data:/data" -v "$PWD/models:/models:ro" sandstone:qwen35
+  -v "$PWD/docker-data:/data" -v "$PWD/models:/models:ro" ghcr.io/wixely/basalt-turing:qwen35
 ```
 
 ## Build and settings
