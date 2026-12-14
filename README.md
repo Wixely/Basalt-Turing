@@ -9,9 +9,9 @@ The binaries, build targets and model packs keep their Basalt names.
 source release.** Start with the [Linux quick start](#linux-quick-start).
 The upstream downloads below target other GPUs.
 
-The development branch includes the [updated Basalt web console](docs/console.md)
-with text chat, request inspection and a built-in benchmark. The v0.1.0 tag
-still ships the earlier dashboard.
+The [updated Basalt web console](docs/console.md) supports text chat,
+request inspection and a built-in benchmark. The v0.1.0 tag ships the
+earlier dashboard.
 
 [Linux quick start](#linux-quick-start) · [Quality settings](#quality-settings) ·
 [Text benchmarks](#text-generation) · [256K context](#256k-context) ·
@@ -31,9 +31,33 @@ cover the GPU dense path and host embeddings. The [precision checks](docs/precis
 include 25,500 scored Qwen3.8 text positions against BF16 and report
 the numerical outliers and changes in greedy output.
 
-Blackwell remains the reference implementation. The RTX 8000 results below
-come from the Sandstone revisions listed in the benchmark notes. The upstream
-integration still needs Linux builds and repeat runs on the RTX 8000.
+Blackwell remains the reference implementation. The historical RTX 8000
+results come from the revisions listed in their benchmark notes.
+
+### Upstream integration check
+
+On 2026-12-14 we built both Turing targets on Linux with CUDA 13.0.88 and
+compared integration engine `006ccb7a2` against Sandstone `579286573`.
+Both used the same NVFP4 packs on the RTX 8000 at 250 W, with a 4,096-token
+context, FP16 KV, one request at a time, and prompt caching off. Qwen3.8
+text used `--spec 4`. Qwen4 used `--spec 0 --prefill 3072`. Requests
+used temperature 0, seed 42, and reasoning off. The vision runs used the
+resident Qwen3.8 encoder and the dynamic Qwen4 encoder with matched image sizes.
+
+| Warm requests | Metric | Sandstone | Integration | Matching answers |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3.8 text with MTP | Decode tokens/s | 65.94 | 65.55 | 4/4 |
+| Qwen4 text | Decode tokens/s | 80.41 | 79.09 | 4/4 |
+| Qwen3.8 vision, ~512 image tokens | Median wall time | 1,163 ms | 1,159 ms | 3/3 |
+| Qwen3.8 vision, ~1,024 image tokens | Median wall time | 1,617 ms | 1,614 ms | 3/3 |
+| Qwen4 vision, ~512 image tokens | Median wall time | 1,082 ms | 995 ms | 3/3 |
+| Qwen4 vision, ~1,024 image tokens | Median wall time | 1,573 ms | 1,489 ms | 3/3 |
+
+Decode rates pool the generated tokens and decode time across four prompts
+per model. Each vision row uses three DocVQA images, with warm-up requests
+excluded. On both revisions, exact matches rose from 1/3 to 3/3 for Qwen3.8
+and from 2/3 to 3/3 for Qwen4 at the higher budget. The affected Blackwell
+targets compiled for `sm_120`.
 
 ## Quality settings
 
