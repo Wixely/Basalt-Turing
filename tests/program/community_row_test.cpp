@@ -3,8 +3,8 @@
 //   community_row_test                    the built-in cases
 //   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
 //                                         compares the file and its path with what tools/check_benchmarks.py spells)
-//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree)
-//   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
+//   community_row_test --ids < FILES      prints the id of each row file listed on stdin
+//   community_row_test --dup < FILES      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
 //                                         for community_row_fix_test.py to compare with the checker
 #include "basalt/program/community_row.hpp"
 #include "basalt/platform/file.hpp"
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -64,13 +65,14 @@ bool read_all(const char* path, std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && (std::strcmp(argv[1], "--dup") == 0 || std::strcmp(argv[1], "--ids") == 0)) {
+    if (argc == 2 && (std::strcmp(argv[1], "--dup") == 0 || std::strcmp(argv[1], "--ids") == 0)) {
         std::vector<CommunityRow> rows;
-        for (int k = 2; k < argc; ++k) {
+        std::string path;
+        while (std::getline(std::cin, path)) {
             std::string text, err;
             rows.emplace_back();
-            if (!read_all(argv[k], text) || !community_parse_row(text, rows.back(), err)) {
-                std::printf("community_row: %s: %s\n", argv[k], err.c_str());
+            if (!read_all(path.c_str(), text) || !community_parse_row(text, rows.back(), err)) {
+                std::printf("community_row: %s: %s\n", path.c_str(), err.c_str());
                 return 1;
             }
         }

@@ -74,6 +74,10 @@ def check(community, *flags):
     return r.returncode, r.stdout
 
 
+def compare(flag, files):
+    return subprocess.run([exe, flag], input="".join(path + "\n" for path in files), capture_output=True, text=True)
+
+
 with tempfile.TemporaryDirectory() as d:
     # the bench's file is the checker's house format, at the checker's path
     for case in ("plain", "odd"):
@@ -95,10 +99,10 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-    ran = subprocess.run([exe, "--ids", *files], capture_output=True, text=True)
+    ran = compare("--ids", files)
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
     report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
-    ran = subprocess.run([exe, "--dup", *real_files], capture_output=True, text=True)
+    ran = compare("--dup", real_files)
     report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
@@ -127,9 +131,9 @@ with tempfile.TemporaryDirectory() as d:
         a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
         cb.write_text(a, cb.canonical_row(row()))
         cb.write_text(b, cb.canonical_row(other))
-        ran = subprocess.run([exe, "--dup", a, b], capture_output=True, text=True)
+        ran = compare("--dup", [a, b])
         cpp_same = ran.stdout.split() == ["1", "0"]
-        ids = subprocess.run([exe, "--ids", a, b], capture_output=True, text=True).stdout.split()
+        ids = compare("--ids", [a, b]).stdout.split()
         ok = cpp_same == same == cb.same_setup(row(), other) and ids == [cb.row_id(row()), cb.row_id(other)]
         if ok and same and ids[0] != ids[1]:   # one setup under two ids: the checker names the clash
             code, out = check(fresh(d, row(), other))
