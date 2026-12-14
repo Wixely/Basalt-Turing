@@ -1,15 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# Container image for Basalt: the engine, the Python server and its venv on an
-# NVIDIA CUDA 13 runtime.
-#
-# Build from the repository root:
-#   docker build -t basalt .
-#
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
+# Sandstone image for NVIDIA Turing (sm_75), with the Qwen3.8 engine and the
+# Python server. Build from the repository root with docker build -t sandstone .
+# The GPU is only needed to run the image through NVIDIA Container Toolkit.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
@@ -26,18 +19,17 @@
 #            conversation disk tier is on, that tier
 #   /models  the .basalt model files
 
-ARG CUDA_TAG=13.4.3
+ARG CUDA_TAG=13.0.2
 
 # ------------------------------------------------------------------ build stage
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
-# Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
-# architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
-ARG BASALT_MODELS=all
+ARG CMAKE_CUDA_ARCHITECTURES=75
+ARG BASALT_MODELS
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake git python3 \
+        ca-certificates cmake g++ git ninja-build python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
@@ -45,9 +37,23 @@ COPY . /opt/basalt/
 
 # The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
 # same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
-    && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
-       cmake --build build -j"$(nproc)"
+RUN set -eu; \
+    models="${BASALT_MODELS:-all}"; \
+    set --; \
+    case "${CMAKE_CUDA_ARCHITECTURES}" in \
+        75|75-*) \
+            models="${BASALT_MODELS:-qwen35}"; \
+            set -- -DSANDSTONE_TURING_VISION_FP16=ON; \
+            if [ "$models" = qwen35 ]; then \
+                set -- "$@" -DSANDSTONE_TURING_PROMPT_480=ON -DSANDSTONE_TURING_FFN_CACHE=ON; \
+            fi \
+            ;; \
+    esac; \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES}" \
+        -DBASALT_MODELS="$models" "$@"; \
+    UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+        cmake --build build --parallel "$(nproc)"
 
 # ----------------------------------------------------------------- final stage
 FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04

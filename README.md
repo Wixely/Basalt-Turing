@@ -15,7 +15,7 @@ earlier dashboard.
 
 [Linux quick start](#linux-quick-start) · [Quality settings](#quality-settings) ·
 [Text benchmarks](#text-generation) · [256K context](#256k-context) ·
-[Vision benchmarks](#vision) · [Build and settings](#build-and-settings) ·
+[Vision benchmarks](#vision) · [Docker](#docker) · [Build and settings](#build-and-settings) ·
 [Upstream Basalt](#upstream-basalt)
 
 ## What works on the RTX 8000
@@ -352,6 +352,29 @@ In another terminal, try a short request.
 curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"sandstone-qwen38-27b","messages":[{"role":"user","content":"What is the capital of France? Reply with the city name only."}],"temperature":0,"seed":42,"reasoning_effort":"none","max_tokens":12}'
+```
+
+## Docker
+
+Build from the repository root. The default image targets the RTX 8000
+(Turing, `sm_75`) with Qwen3.8 text and FP16 vision.
+
+```sh
+docker build -t sandstone:qwen35 .
+docker build --build-arg BASALT_MODELS=qwen4exp -t sandstone:qwen4 .
+```
+
+Each Turing image contains one model backend. To build for a Blackwell
+desktop GPU, use `--build-arg CMAKE_CUDA_ARCHITECTURES=120`.
+
+With NVIDIA Container Toolkit configured, put the v2 server config in
+`docker-data/basalt_config.json` and the model pack in `models/`. Set the
+config's `model` to the path inside the container (for example
+`/models/qwen3.8-27b.basalt`) and keep `server.port` at 8080 for this command.
+
+```sh
+docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
+  -v "$PWD/docker-data:/data" -v "$PWD/models:/models:ro" sandstone:qwen35
 ```
 
 ## Build and settings
