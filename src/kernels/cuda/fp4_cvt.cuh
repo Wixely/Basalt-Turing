@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/kernels/fp_quant_bits.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
@@ -12,14 +13,30 @@ namespace basalt::kernels {
 // the four bytes of a word as four f16 pairs of E2M1 codes, exactly: byte j (first code in its low nibble) as d[j] (the
 // conversions read the bytes in place, no shifts)
 __device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned byte = (w >> (8 * j)) & 0xff;
+        const __half2 pair = __floats2half2_rn(quant_bits::e2m1(byte & 15), quant_bits::e2m1(byte >> 4));
+        d[j] = *reinterpret_cast<const uint32_t*>(&pair);
+    }
+#else
     asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
         " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
+#endif
 }
 // the two halves of a word as two f16 pairs of E4M3 codes, exactly (read in place)
 __device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    const __half2_raw a = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w), __NV_E4M3);
+    const __half2_raw b = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w >> 16), __NV_E4M3);
+    lo = static_cast<uint32_t>(a.x) | (static_cast<uint32_t>(a.y) << 16);
+    hi = static_cast<uint32_t>(b.x) | (static_cast<uint32_t>(b.y) << 16);
+#else
     asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2; cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
         : "=r"(lo), "=r"(hi) : "r"(w));
+#endif
 }
 
 // The two E4M3 scale bytes of one raw NVFP4 block (db = the 16-bit pair, low byte = group 2b) as the FP16 pair

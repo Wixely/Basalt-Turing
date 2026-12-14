@@ -82,6 +82,14 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
     check("swiglu_scaled");
 }
 
+void swiglu_scaled_rows(const float* g, const float* u, const float* sg, const float* su, const int* exponents,
+                        float* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(swiglu_scaled_rows_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream,
+               g, u, sg, su, exponents, h, rows, width, ld_gu);
+    check("swiglu_scaled_rows");
+}
+
 void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
     if (rows <= 0) return;
     launch_pdl(swiglu_bf16_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, (uint16_t*) h, rows,
@@ -97,6 +105,7 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
     check("swiglu_clamped");
 }
 
+#if BASALT_CUDA_CC != 75
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
@@ -111,9 +120,14 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     check("bf16_rows_dot");
 }
 
+#endif
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
+#if BASALT_CUDA_CC == 75
+    f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
+                          (cudaStream_t) stream>>>(x, w, y, T, N, K);
+#else
     if (K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
@@ -129,9 +143,11 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
         f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
                               (cudaStream_t) stream>>>(x, w, y, T, N, K);
     }
+#endif
     check("f32_rows_dot");
 }
 
+#if BASALT_CUDA_CC != 75
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
@@ -157,6 +173,8 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
 }
+
+#endif
 
 }  // namespace basalt::kernels
 

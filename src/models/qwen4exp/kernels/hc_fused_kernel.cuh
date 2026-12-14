@@ -217,6 +217,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     }
 }
 
+#if BASALT_CUDA_CC != 75
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
 // [form: the 8-bit copies, the int8-row form][bench stamps][T - 1]
@@ -232,6 +233,7 @@ constexpr KernelFn kKernels[2][2][MAXT] = {
 
 unsigned long long* g_dbg = nullptr;
 int g_slot = 0;
+#endif
 #endif
 }  // namespace
 }  // namespace basalt::kernels

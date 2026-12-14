@@ -271,6 +271,7 @@ hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restri
     }
 }
 
+#if BASALT_CUDA_CC != 75
 __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
 }
@@ -377,6 +378,8 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
         }
     }
 }
+
+#endif
 
 __device__ __forceinline__ float sigmoidf(float v) { return 1.f / (1.f + expf(-v)); }
 
@@ -523,6 +526,9 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
 
 void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
                      const HcArgs& a, float* workspace, float* coef, void* stream) {
+#if BASALT_CUDA_CC == 75
+    hc_mixes(x, hc_fn, hc_scale, hc_base, n_tokens, a, workspace, coef, stream);
+#else
     if (n_tokens <= 0) return;
     const int flat = kHcMult * a.n_embd;
     if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) throw std::invalid_argument("hc_mixes_prompt: geometry");
@@ -541,6 +547,7 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
     hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, a.rms_eps, a.hc_eps,
                                                        a.sinkhorn_iters, coef);
     if (!stream) cudaStreamSynchronize(nullptr);
+#endif
 }
 
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream) {

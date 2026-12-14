@@ -53,6 +53,10 @@ def body_reading(shared):
             te = self.headers.get("Transfer-Encoding", "") or ""
             return te.split(",")[-1].strip().lower() == "chunked"
 
+        def _continue_upload(self) -> None:
+            if self.request_version == "HTTP/1.1" and self.headers.get("Expect", "").strip().lower() == "100-continue":
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+
         def _read(self, n: int) -> bytes:
             """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
             stopped arriving into a 408 and gives the thread back, instead of holding it for the life of the server."""
@@ -73,6 +77,7 @@ def body_reading(shared):
         def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
             """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
             read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
+            self._continue_upload()
             parts, total = [], 0
             while True:
                 line = self._readline(1025)
@@ -121,6 +126,8 @@ def body_reading(shared):
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+            if length:
+                self._continue_upload()
             body = self._read(length)
             if len(body) != length:
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")

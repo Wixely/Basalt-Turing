@@ -501,7 +501,7 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 // The launch shapes (a row's arithmetic is the same in each): a one-row call takes one row a block with six helper warps
 // and all four tiles of a span staged at once; a wider call two rows a block (one sequence's whole-prefix rows share
 // the tiles), one tile staged ahead.
-constexpr int VNW_ONE = 8, VSTG_ONE = 4;
+constexpr int VNW_ONE = 8, VSTG_ONE = BASALT_CUDA_CC == 75 ? 2 : 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);

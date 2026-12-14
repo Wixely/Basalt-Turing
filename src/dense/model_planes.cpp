@@ -24,8 +24,8 @@ bool decode_drafter(Model& m, std::string& err) {
     if (!bd.present || m.o.drafter != Drafter::Block) return true;
     // the memory and the new forms now (later sizing sees them); the kernels that make them once the weights have landed
     // (attach_drafter), in this order, through one scratch buffer of the largest matrix
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
-    size_t& tmp_bytes = m.drafter_tmp;
+    std::vector<std::function<bool(void*)>>& steps = m.layout_steps;
+    size_t& tmp_bytes = m.layout_tmp;
     auto q8 = [](const Linear& l) { return l.type == 8 && l.cols % 256 == 0 && l.rows > 0; };
     auto bytes = [](const Linear& l) { return (size_t) l.rows * (size_t) l.cols / 32 * 34; };
     auto in_place = [&](Linear& l) -> bool {
@@ -182,10 +182,11 @@ bool decode_planes(Model& m, std::string& err) {
             return false;
         }
     }
+    if (!prepare_weight_layout(m, err)) return false;
     m.wd = m.w;
     if (m.g.moe_experts <= 0) return true;
     namespace wg = kernels::wgemm;
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
+    std::vector<std::function<bool(void*)>>& steps = m.layout_steps;
     bool ok = true;
     auto conv = [&](Linear& l) {
         if (!l.w || l.type != 8 || l.cols % 256 != 0 || l.rows <= 0) return;

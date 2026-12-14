@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/turing_warp.cuh"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "resident_plan.cuh"
@@ -63,7 +64,7 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
     for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
     // the warp's largest logit as one integer reduction over the ordered bits (a lane's maximum is never a NaN; +0 and -0
     // subtract alike below)
-    maximum = ordered_float(__reduce_max_sync(0xffffffffu, ordered_bits(maximum)));
+    maximum = ordered_float(::basalt::kernels::warp_max(ordered_bits(maximum)));
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
@@ -102,8 +103,8 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         // the warp's largest value, the lowest expert on a tie: two integer reductions on the heads' ordered bits (a value
         // here is a softmax probability or -FLT_MAX, never a NaN or a denormal, so the bits order as the floats)
         const uint32_t head = (uint32_t) (key[0] >> 32);
-        const uint32_t top = __reduce_max_sync(0xffffffffu, head);
-        const int expert = (int) __reduce_min_sync(0xffffffffu, head == top ? ~(uint32_t) key[0] : 0xffffffffu);
+        const uint32_t top = ::basalt::kernels::warp_max(head);
+        const int expert = (int) ~::basalt::kernels::warp_max(head == top ? (uint32_t) key[0] : 0u);
         const float best = ordered_float(top);
         if ((expert & 31) == lane) {
 #pragma unroll

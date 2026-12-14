@@ -6,6 +6,9 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#if BASALT_CUDA_CC == 75
+#include "basalt/prefill/nvfp4_prompt.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -134,7 +137,7 @@ struct ChunkScratch {
     float *y = nullptr, *yn = nullptr;
     void* work = nullptr;
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
-    float* attn_split = nullptr;                  // gqa_prompt_attn's key-split scratch (kAttnSplits splits)
+    float* attn_split = nullptr;                  // the compiled prompt attention stage's workspace
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float *hn = nullptr, *cat = nullptr;          // the drafter's history: main's normed rows, its input rows
     float* dacc = nullptr;                        // the block drafter's projected features of the chunk's rows
@@ -189,6 +192,12 @@ public:
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
+#if BASALT_CUDA_CC == 75
+    std::unique_ptr<prefill::nvfp4::Context> prompt_nvfp4;
+#if defined(SANDSTONE_TURING_FFN_CACHE)
+    std::vector<prefill::nvfp4::CachedWeight> ffn_cache_plan;
+#endif
+#endif
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
     // beside it in what it leaves
     cudaStream_t pre_stream = nullptr;
@@ -217,8 +226,8 @@ public:
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
-    std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
-    size_t drafter_tmp = 0;                      // the scratch they go through
+    std::vector<std::function<bool(void*)>> layout_steps;   // transformations applied after weights have loaded
+    size_t layout_tmp = 0;                       // the scratch they go through
     void* enc_arena = nullptr;
     size_t enc_bytes = 0;
     StagePtr prompt_split;                       // the prompt split: a second card reading long prompts' last layers (null: none)
@@ -247,6 +256,8 @@ struct SessionState;
 struct PeerStateDeleter {
     void operator()(SessionState* s) const;
 };
+bool prepare_weight_layout(Model& m, std::string& err);
+
 /// One conversation's device state.
 /// The vocabulary rows the MTP drafter's head scores: its pick is a proposal the full head verifies, so on an F8 or NVFP4
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).

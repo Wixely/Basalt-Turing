@@ -1,3 +1,12 @@
+# Basalt for Turing
+
+The Turing main GPU backend is in scope for this fork. Preserve the
+Blackwell implementation. Keep architecture-specific code behind shared
+interfaces and follow the validation rules in CONTRIBUTING.md.
+The upstream instructions below describe the original target.
+
+---
+
 # AGENTS.md
 
 Basalt is a local inference engine built for NVIDIA Blackwell (sm_120, and sm_121 on the integrated Blackwell of an Arm64

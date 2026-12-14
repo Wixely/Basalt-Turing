@@ -66,6 +66,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // 8-bit copies (hc8)
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
+#if BASALT_CUDA_CC == 75
+        if (!hc_fp8 || dense_pack)
+            return fatal_start_error("Turing requires Qwen4-35B-A3B with FP8 hyper-connections");
+#endif
         if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"

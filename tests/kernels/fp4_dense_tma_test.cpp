@@ -119,14 +119,20 @@ Ref reference(const std::vector<float>& w, const std::vector<float>& x, int64_t 
     return r;
 }
 
+#if BASALT_CUDA_CC != 75
 int bench();
+#endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+#if BASALT_CUDA_CC != 75
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
+#else
+    (void) argc; (void) argv;
+#endif
 
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
     std::mt19937 rng(11);
@@ -270,6 +276,7 @@ int main(int argc, char** argv) {
     return ok ? 0 : 1;
 }
 
+#if BASALT_CUDA_CC != 75
 namespace {
 
 uint64_t xs = 88172645463325252ull;
@@ -385,3 +392,5 @@ int bench() {
 }
 
 }  // namespace
+
+#endif

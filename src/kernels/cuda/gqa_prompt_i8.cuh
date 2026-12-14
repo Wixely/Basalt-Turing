@@ -45,22 +45,22 @@ namespace {
 // normalized by its own sum with their (max, sum) and prompt_i8_merge_kernel combines the splits.
 constexpr int I8BC = 64;                                   // cells per key tile
 constexpr int I8_TILE = I8BC * HD;                         // bytes of one tile's K (or V) codes
-constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
+[[maybe_unused]] constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
 
 template <int W> constexpr int i8_smem() { return W * 16 * HD + 2 * I8_STAGE; }
 
 // IO: the queries and the output rows in FP32 or BF16 (the prompt chunk's)
 __device__ __forceinline__ float io_ld(const float* p) { return *p; }
 __device__ __forceinline__ float io_ld(const __nv_bfloat16* p) { return __bfloat162float(*p); }
-__device__ __forceinline__ void io_st4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
-__device__ __forceinline__ void io_st4(__nv_bfloat16* p, float4 v) {
+[[maybe_unused]] __device__ __forceinline__ void io_st4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
+[[maybe_unused]] __device__ __forceinline__ void io_st4(__nv_bfloat16* p, float4 v) {
     const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
     *reinterpret_cast<uint2*>(p) = make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
 }
 __device__ __forceinline__ void io_st1(float* p, float v) { *p = v; }
 __device__ __forceinline__ void io_st1(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-__device__ __forceinline__ void io_st2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
-__device__ __forceinline__ void io_st2(__nv_bfloat16* p, float2 v) {
+[[maybe_unused]] __device__ __forceinline__ void io_st2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
+[[maybe_unused]] __device__ __forceinline__ void io_st2(__nv_bfloat16* p, float2 v) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
     *reinterpret_cast<unsigned*>(p) = *reinterpret_cast<const unsigned*>(&h);
 }
@@ -553,6 +553,44 @@ int opt_in_device() {
     return dev;
 }
 
+#if BASALT_CUDA_CC == 75
+bool prompt_int8_cache(const KvInt8& q8) {
+    return q8.k && q8.v && q8.ks && q8.vs && !q8.fp4 && !q8.k8v5 && q8.cs >= 0;
+}
+template<class IO>
+void launch_prompt_q8(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T,
+                      IO* out, cudaStream_t st, KvFar far_kv, float* workspace, size_t workspace_floats) {
+    if (!prompt_int8_cache(q8) || n_kv < 1 || n_head < n_kv || n_head % n_kv ||
+        PROWS % (n_head / n_kv) || pos0 < 0 || pos0 > INT32_MAX - T ||
+        (far_kv.at < pos0 + T && (far_kv.at < 0 || !prompt_int8_cache(far_kv.q8)))) {
+        basalt::log::error("basalt", "gqa_prompt_attn: invalid int8 cache or head layout");
+        std::exit(1);
+    }
+    const size_t values = (size_t)(pos0 + T) * n_kv * HD;
+    if (!workspace || workspace_floats < values) {
+        basalt::log::error("basalt", "gqa_prompt_attn: int8 prompt workspace is too small");
+        std::exit(1);
+    }
+    static std::atomic<bool> raised[64];
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_cache_kernel<IO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(PromptCompactSmem16)) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    auto* kc = reinterpret_cast<__half*>(workspace);
+    auto* vc = kc + values;
+    prompt_unpack_kernel<<<(unsigned)(pos0 + T), 128, 0, st>>>(q8, far_kv, n_kv, kc, vc);
+    prompt_cache_kernel<<<grid, PNW * 32, sizeof(PromptCompactSmem16), st>>>(q, kc, vc, n_head, n_kv, pos0, T, out);
+    check("gqa_prompt_attn");
+}
+#endif
+
 template <int W, bool Split, class IO = float>
 void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* out, KvInt8 q8, int splits,
                       float* scratch, cudaStream_t st, KvFar far_kv) {
@@ -647,7 +685,7 @@ struct I8Plan {
     int warps = 8, splits = 1;
 };
 std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
-I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
+[[maybe_unused]] I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
     constexpr int kMaxSplits = 8;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
     if (dev < 0) cudaGetDevice(&dev);

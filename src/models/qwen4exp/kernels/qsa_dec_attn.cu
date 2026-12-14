@@ -1,3 +1,5 @@
+#include "basalt/kernels/turing_warp.cuh"
+#include "basalt/kernels/shared_copy.cuh"
 // src/models/qwen4exp/kernels/qsa_dec_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp.
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"

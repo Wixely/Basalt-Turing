@@ -76,6 +76,8 @@ def page_routes(router, shared):
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
                 else:
+                    if length:
+                        self._continue_upload()
                     complete = len(self.rfile.read(length)) == length
             except BadBody as e:
                 self.close_connection = True

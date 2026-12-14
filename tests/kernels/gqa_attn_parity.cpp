@@ -106,6 +106,10 @@ int main(int argc, char** argv) {
 
     nvfp4_qk_prepare_checks(nd, fails);
 
+    if (argc > 1 && std::strcmp(argv[1], "--prepare-only") == 0) {
+        std::printf("%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
     // ---- attention: a cache of L cells, decode windows and a prompt chunk
     const int64_t L = 3000, max_cells = 4096;
     std::vector<uint16_t> kc((size_t) max_cells * NKV * HD), vc(kc.size());

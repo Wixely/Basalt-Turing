@@ -61,6 +61,24 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 }
 
 void unit_tests() {
+    {
+        SuffixDrafter d(3, 64, 256);
+        int32_t doc[32], out[8];
+        for (int i = 0; i < 32; ++i) doc[i] = 100 + i;
+        d.append(doc, 32);
+        int match = 0;
+        const int n = d.propose_after(doc, 16, 3, out, &match);
+        check(n == 3 && out[0] == 116 && SuffixDrafter::replaces_launch(match, n, 4, true, false),
+              "a quoted passage fills a four-row window before append");
+        d.append(doc, 16);
+        for (int window : {2, 3, 4, 8, 9, 12}) {
+            const int count = d.propose(window > 8 ? 8 : window - 1, out);
+            check(SuffixDrafter::replaces_launch(d.last_match(), count, window, true, false), "full lookup after append");
+            check(!SuffixDrafter::replaces_launch(16, count - 1, window, true, false), "partial lookup keeps neural drafting");
+        }
+        check(!SuffixDrafter::replaces_launch(15, 3, 4, true, false) && !SuffixDrafter::replaces_launch(16, 3, 4, false, false)
+              && !SuffixDrafter::replaces_launch(16, 0, 1, true, false), "match length, reliability and enabled window");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

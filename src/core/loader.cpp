@@ -1,6 +1,7 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
@@ -424,18 +425,19 @@ struct Loader::Impl {
         return false;
     }
 
-    bool open(const LoadPlan::File& file, FileHandle*& out, std::string& err) {
+    bool open(const LoadPlan::File& file, bool cached, FileHandle*& out, std::string& err) {
         const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
         auto it = files.find(key);
         if (it == files.end()) {
             FileHandle f;
             if (file.fd >= 0) {
-                f.direct = platform::open_unbuffered(file.fd);
+                if (!cached) f.direct = platform::open_unbuffered(file.fd);
                 f.buffered = file.fd;
                 f.owns_buffered = false;
             } else {
-                f.direct = platform::open_unbuffered(file.path);
+                if (!cached) f.direct = platform::open_unbuffered(file.path);
                 f.buffered = platform::open_fd_utf8(file.path);
+                if (cached && f.buffered < 0) f.direct = platform::open_unbuffered(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
                 err = "cannot open " + (file.fd >= 0 ? key : file.path);
@@ -537,8 +539,22 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
             }
     }
+    // Lazy vision restarts can reuse the OS file cache when the model fits in available host memory.
+    // A loader keeps the mode of each file it already has open.
+    bool cached = false;
+    if constexpr (kCudaCC == 75) {
+        if (any_dev && !handles.empty()) {
+            uint64_t room = platform::available_memory();
+            for (const LoadItem& it : items) {
+                if (it.from != nullptr) continue;
+                room -= std::min(room, it.bytes);
+                if (!room) break;
+            }
+            cached = room > 0;
+        }
+    }
     for (size_t i = 0; i < handles.size(); ++i)
-        if (!m.open(plan.files()[i], handles[i], err)) return false;
+        if (!m.open(plan.files()[i], cached, handles[i], err)) return false;
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the

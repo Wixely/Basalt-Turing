@@ -20,9 +20,10 @@ namespace {
 template <bool Q8>
 struct SplitSmem {
     static constexpr int N = 64;
+    static constexpr bool reuse_k = !Q8 && BASALT_CUDA_CC == 75;
     union {
         struct {
-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
+            alignas(16) uint16_t dec[Q8 || reuse_k ? N * 256 : 2 * N * 256];
             alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
             alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
         } c;
@@ -124,7 +125,7 @@ __global__ void __launch_bounds__(256, 2)
             }
         } else {
             const uint16_t* pool = key ? p.k_pool : p.v_pool;
-            uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+            uint16_t* base = s.c.dec + (key || S::reuse_k ? 0 : N * 256);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int k = slice * 8 + j, row = first_key + k, d = lane * 8;
@@ -180,7 +181,7 @@ __global__ void __launch_bounds__(256, 2)
         pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
         expand(slice);   // each D warp decodes the K half it staged and reads
         __syncwarp();   // ... and only then stages V's codes over that half
-        stage(false, rows);
+        if constexpr (!S::reuse_k) stage(false, rows);
         cp_commit();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -210,12 +211,16 @@ __global__ void __launch_bounds__(256, 2)
         // each D warp decodes V into the partner's half: the only bytes of it still read are the partner's logits,
         // which this warp has just read
         __syncwarp();
+        if constexpr (S::reuse_k) {
+            pair_sync();
+            stage(false, rows);
+        }
         expand(slice ^ 1);
         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
+        const uint16_t* vs = s.c.dec + (Q8 || S::reuse_k ? 0 : N * 256);
         if (start + N < end) {
             rows = make_row(a_cell, a_page);
-            stage(true, rows);
+            if constexpr (!S::reuse_k) stage(true, rows);
             cp_commit();
             a_cell = c2;
             a_page = load_page(a_cell);
@@ -261,6 +266,10 @@ __global__ void __launch_bounds__(256, 2)
             const int d = (slice * 8 + n) * 16 + ((lane >> 3) & 1) * 8;
             ldsm_x4_t(vf, saddr(vs + r * 256 + swz(r, d)));
             mma(acc[n], vf, pf[0], pf[1]);
+        }
+        if constexpr (S::reuse_k) {
+            pair_sync();
+            if (start + N < end) stage(true, rows);
         }
     }
     cp_wait0();

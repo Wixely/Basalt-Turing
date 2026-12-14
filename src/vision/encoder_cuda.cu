@@ -101,6 +101,7 @@ struct CudaEncoder::Impl {
     // A SigLIP2-derived tower (projector hy_v4_flash): one patch tap, an edge x edge position table resampled per grid, no rotation,
     // an RMS norm then a 2x2 merge product with an erf GELU, and a newline row after each merged row
     bool hy4 = false;
+    bool half_matrix = false;
     int edge = 48;
     // The class-token tower (a file with v.class_embd): 20-pixel patches of a picture on whole cells of patch x merge pixels (the
     // encoder pads and normalises it), a class token in front, a pre-norm, 2D rotary positions on interleaved pairs, layer
@@ -144,6 +145,7 @@ struct CudaEncoder::Impl {
     // work buffers (nmax patches; the class-token tower's products a chunk of rows at a time); d_patches holds the picture's
     // bytes for the class-token tower
     float *d_patches = nullptr, *x = nullptr, *g = nullptr, *rope = nullptr, *d_out = nullptr;
+    __half* half_act = nullptr;
     __nv_bfloat16* act = nullptr;
     __half *qh = nullptr, *kh = nullptr, *vh = nullptr;
 
@@ -190,31 +192,41 @@ struct CudaEncoder::Impl {
 
     // the work buffers' sizes for `patches` patches, in placement order
     struct Work {
-        size_t patches, x, g, act, rope, q, k, v, out, blas;
-        size_t total() const { return patches + x + g + act + rope + q + k + v + out + blas; }
+        size_t patches, x, g, act, rope, q, k, v, out, half, blas;
+        size_t total() const { return patches + x + g + act + rope + q + k + v + out + half + blas; }
     };
     Work work(size_t N) const {
         if (pool) {   // the picture's bytes, the patches' rows, the gate and up products side by side
             const size_t gcols = std::max({(size_t) 3 * E, (size_t) 2 * F}), acols = std::max({(size_t) E, (size_t) F, (size_t) PV});
             return {up(N * (size_t) PV), up(N * E * 4), up(N * gcols * 4), up(N * acols * 2), up(N * 36 * 2 * 4),
                     up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
-                    up(N / ((size_t) K * K) * (size_t) proj * 4), kBlasWorkspace};
+                    up(N / ((size_t) K * K) * (size_t) proj * 4), 0, kBlasWorkspace};
         }
         if (cls) {   // the picture's bytes, the sequence (class token first), a chunk's products
             const size_t T = N + 1, C = std::min<size_t>(T, kChunkRows);
             const size_t gcols = std::max<size_t>({(size_t) 3 * E, (size_t) F, (size_t) 4 * E}), acols = std::max<size_t>(gcols, (size_t) PV);
             return {up(N * (size_t) patch * patch * 3), up(T * E * 4), up(C * gcols * 4), up(C * acols * 2), up(T * 32 * 2 * 4),
                     up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2),
-                    up(N / 4 * (size_t) proj * 4), kBlasWorkspace};
+                    up(N / 4 * (size_t) proj * 4), 0, kBlasWorkspace};
         }
         return {up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
                 up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
-                up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
+                up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4),
+                half_matrix ? up(N * (size_t) F * 2) : 0, kBlasWorkspace};
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
     bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
+#if BASALT_CUDA_CC == 75 && defined(SANDSTONE_TURING_VISION_FP16)
+        if (half_matrix) {
+            launch_bf16_to_fp16(X, half_act, (size_t) M * K, stream);
+            CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16F, K,
+                            half_act, CUDA_R_16F, K, &zero, Y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT));
+            return true;
+        }
+#endif
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
@@ -258,6 +270,7 @@ struct CudaEncoder::Impl {
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
+        half_matrix = false;
         K = pool ? h.merge : 2;
         if (pool && (K < 2 || h.rope_theta <= 0.f)) {
             e = "unexpected projector hyper-parameters";
@@ -279,6 +292,9 @@ struct CudaEncoder::Impl {
         if (cls) return stage_cls(m, pinned, e);
         if (pool) return stage_pool(m, pinned, e);
         hy4 = m.projector() == "hy_v4_flash";
+#if BASALT_CUDA_CC == 75 && defined(SANDSTONE_TURING_VISION_FP16)
+        half_matrix = !hy4;
+#endif
         if (hy4) {
             const TensorRef* pt = m.find("v.position_embd.weight");
             const int64_t rows = pt && pt->ne.size() == 2 && pt->ne[0] == E ? pt->ne[1] : 0;
@@ -340,7 +356,23 @@ struct CudaEncoder::Impl {
             std::memcpy(image + off, t->data, (size_t) count * esize);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
+        auto b16 = [&](size_t off, const std::string& n, int64_t c) {
+            put(off, n, 30, c, 2);
+            if (!ok || !half_matrix) return;
+            auto* values = (uint16_t*) (image + off);
+            for (int64_t i = 0; i < c; ++i) {
+                const uint32_t bits = (uint32_t) values[i] << 16;
+                float value;
+                std::memcpy(&value, &bits, sizeof(value));
+                if (!std::isfinite(value) || std::abs(value) > 65504.f) {
+                    ok = false;
+                    er = "vision matrix outside FP16 range: " + n;
+                    return;
+                }
+                const __half half = __float2half_rn(value);
+                std::memcpy(&values[i], &half, sizeof(half));
+            }
+        };
         if (hy4) {
             f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * 768);
             f32(o_newline, "v.image_newline", proj);
@@ -641,6 +673,7 @@ struct CudaEncoder::Impl {
         act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
+        half_act = (__half*) next(w.half);
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
         CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));

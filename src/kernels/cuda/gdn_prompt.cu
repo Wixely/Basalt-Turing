@@ -7,6 +7,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/kernels/gdn_prompt_output.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -495,116 +496,7 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
     else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
-
-// The output norm rmsnorm(o) * gamma * act(z) over each head's 128 columns, a block per token over all its heads, for
-// the out projection.  A warp takes a head at a time, lane l holding columns l, l + 32, l + 64 and l + 96; the sum of
-// squares adds the four 32-column warp sums in order.  E4M3: rounded straight to E4M3, scale amax / 448 per token, codes
-// v * (448 / amax) rounded to nearest even and saturated (prefill::fp8::quantize's rows, bitwise).  Bf16: rounded to
-// BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
-// the FP16 copy (y16) and the FP32 rows (yn), either may be null.  I8: the token's row of an i8_gemm plane
-// (prefill/i8_rows.cuh), the codes at codes + t * HV * S and the scale at scales[t].
-enum class NormOut { E4M3, I8, Bf16, Half };
-constexpr int kNormWarps = 16;
-template <class In, NormOut Out, int HV>
-__global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(const In* __restrict__ z,
-                                                                            const float* __restrict__ gamma, float eps,
-                                                                            const __nv_bfloat16* __restrict__ y,
-                                                                            uint8_t* __restrict__ codes,
-                                                                            float* __restrict__ scales,
-                                                                            __nv_bfloat16* __restrict__ yn16,
-                                                                            float* __restrict__ rowmax, uint16_t* __restrict__ y16,
-                                                                            float* __restrict__ yn, GdnGate act) {
-    constexpr bool Keep = Out == NormOut::E4M3 || Out == NormOut::I8;   // the values kept for a rounding by the token amax
-    __shared__ float red[kNormWarps];
-    constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
-    const int64_t t = blockIdx.x;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float v[kNormHeads][4];
-    float m = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kNormHeads; ++i) {
-        const int head = warp + i * kNormWarps;
-        if (head >= HV) break;
-        const size_t base = (size_t) t * HV * S + (size_t) head * S;
-        float oc[4], w[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            oc[k] = __bfloat162float(y[base + lane + 32 * k]);
-            float sp = oc[k] * oc[k];
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
-            w[k] = sp;
-        }
-        const float ss = w[0] + w[1] + w[2] + w[3];
-        const float inv = rsqrtf(ss / (float) S + eps);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int col = lane + 32 * k;
-            const float zv = ld1(z + base + col);
-            const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
-            if constexpr (Out == NormOut::Half) {
-                if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
-                if (yn) yn[base + col] = val;
-            } else if constexpr (Keep) {
-                v[i][k] = Out == NormOut::I8 ? prefill::i8::round_f16(val) : val;   // I8: the FP16 rows' rounding
-                m = fmaxf(m, fabsf(v[i][k]));
-            } else {
-                const __nv_bfloat16 bv = __float2bfloat16_rn(val);
-                yn16[base + col] = bv;
-                m = fmaxf(m, fabsf(__bfloat162float(bv)));
-            }
-        }
-    }
-    if constexpr (Out != NormOut::Half) {
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) red[warp] = m;
-        __syncthreads();
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kNormWarps; ++i) amax = fmaxf(amax, red[i]);
-        if constexpr (Out == NormOut::I8) {
-            if (threadIdx.x == 0) scales[t] = prefill::i8::row_scale(amax);
-            const float q = prefill::i8::row_inv(amax);
-#pragma unroll
-            for (int i = 0; i < kNormHeads; ++i) {
-                const int head = warp + i * kNormWarps;
-                if (head >= HV) break;
-                int8_t* row = reinterpret_cast<int8_t*>(codes) + (size_t) t * HV * S + (size_t) head * S;
-#pragma unroll
-                for (int k = 0; k < 4; ++k) row[lane + 32 * k] = prefill::i8::code(v[i][k], q);
-            }
-        } else if constexpr (Out == NormOut::E4M3) {
-            if (threadIdx.x == 0) scales[t] = amax / 448.0f;
-            const float q = amax > 0.0f ? 448.0f / amax : 0.0f;
-#pragma unroll
-            for (int i = 0; i < kNormHeads; ++i) {
-                const int head = warp + i * kNormWarps;
-                if (head >= HV) break;
-                uint8_t* row = codes + (size_t) t * HV * S + (size_t) head * S;
-#pragma unroll
-                for (int k = 0; k < 4; ++k)
-                    row[lane + 32 * k] = (uint8_t) __nv_cvt_float_to_fp8(v[i][k] * q, __NV_SATFINITE, __NV_E4M3);
-            }
-        } else {
-            if (threadIdx.x == 0 && rowmax) rowmax[t] = amax;
-        }
-    }
-}
-
 // ---------------------------------------------------------------- gates and conv
-template <int HV>
-__global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,
-                                 const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
-                                 int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * HV) return;
-    const int64_t t = i / HV, h = i % HV;
-    const float v = ab[t * 2 * HV + h] + dt[h];
-    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
-    beta[i] = 1.0f / (1.0f + __expf(-ab[t * 2 * HV + HV + h]));
-}
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)
 template <class In, int HV>
 __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const In* __restrict__ qkv, int64_t T) {
@@ -674,15 +566,6 @@ bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
     return state == S && k_heads == HK && (v_heads == 48 || v_heads == 32) && conv_taps == 4;
 }
 
-template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
-    if (T > 0) gdn_gates_kernel<HV><<<(unsigned) ((T * HV + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
-    check("gdn_gates");
-}
-void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads) {
-    if (v_heads == 32) gates_impl<32>(ab, dt, ssm_a, gate, beta, T, stream);
-    else gates_impl<48>(ab, dt, ssm_a, gate, beta, T, stream);
-}
-
 uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     const int64_t chunks = (T + CK - 1) / CK;
     return (uint64_t) chunks * (HK * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
@@ -719,19 +602,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         }
         // the history after the chunk, once both kernels have read the one before it
         gdn_conv_hist_kernel<In, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
-        constexpr unsigned NT = kNormWarps * 32;
-        if (yq)
-            gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
-                z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act);
-        else if (y8)
-            gdn_out_norm_token_kernel<In, NormOut::E4M3, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, y8, y8_scale, nullptr,
-                                                                                    nullptr, nullptr, nullptr, act);
-        else if (yn16)
-            gdn_out_norm_token_kernel<In, NormOut::Bf16, HV><<<(unsigned) T, NT, 0, s>>>(
-                z, gamma, eps, y, nullptr, nullptr, reinterpret_cast<__nv_bfloat16*>(yn16), rowmax, nullptr, nullptr, act);
-        else if (y16 || yn)
-            gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, nullptr, nullptr,
-                                                                                    nullptr, nullptr, y16, yn, act);
+        gdn_prompt_output(z, gamma, eps, y, y16, T, stream, act, yn, y8, y8_scale, yn16, rowmax, HV, yq, yq_scale);
     }
     check("gdn_recurrence");
 }
@@ -763,9 +634,4 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                                            nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
 }
 
-void gdn_prompt_warm() {
-    cudaFuncAttributes a;
-    (void) cudaFuncGetAttributes(&a, gdn_gates_kernel<32>);
-    (void) cudaGetLastError();
-}
 }  // namespace basalt::kernels

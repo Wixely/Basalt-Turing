@@ -60,6 +60,39 @@ class ChunkedBody(unittest.TestCase):
 
     REQ = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()
 
+    def test_expect_continue_before_upload_and_close_after_response(self):
+        stream = json.dumps(dict(json.loads(self.REQ), stream=True)).encode() + b" " * (1 << 20)
+        for path, framing, body in (
+            (b"/v1/chat/completions", b"Content-Length: %d" % len(stream), stream),
+            (b"/v1/chat/completions", b"Transfer-Encoding: chunked", chunked(self.REQ)),
+            (b"/api/monitor/clear", b"Content-Length: 2", b"{}"),
+            (b"/api/monitor/clear", b"Transfer-Encoding: chunked", chunked(b"{}")),
+        ):
+            with self.subTest(path=path, framing=framing), socket.create_connection(
+                ("127.0.0.1", self.port), timeout=3
+            ) as s, s.makefile("rb") as response:
+                s.sendall(CRLF.join([b"POST " + path + b" HTTP/1.1", b"Host: 127.0.0.1",
+                                     b"Content-Type: application/json", b"Expect: 100-Continue", framing, b"", b""]))
+                self.assertEqual(response.readline(), b"HTTP/1.1 100 Continue\r\n")
+                self.assertEqual(response.readline(), CRLF)
+                s.sendall(body)
+                self.assertEqual(response.readline(), b"HTTP/1.0 200 OK\r\n")
+                reply = response.read()  # Wait for the server to close, including after the last SSE event.
+                if body is stream:
+                    self.assertIn(b"data: [DONE]", reply)
+
+    def test_expect_continue_skips_rejected_or_empty_bodies_and_http_10(self):
+        for version, length, body, expected in (
+            (b"1.1", b"invalid", b"", 400),
+            (b"1.1", b"999999999", b"", 413),
+            (b"1.1", b"0", b"", 200),
+            (b"1.0", b"2", b"{}", 200),
+        ):
+            with self.subTest(version=version, length=length):
+                head = CRLF.join([b"/api/monitor/clear HTTP/" + version, b"Content-Type: application/json",
+                                  b"Expect: 100-continue", b"Content-Length: " + length, b""])
+                self.assertEqual(self.send(head, body)[0], expected)
+
     def test_a_chunked_chat_request_is_read(self):
         status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, chunked(self.REQ))
         self.assertEqual(status, 200, body)

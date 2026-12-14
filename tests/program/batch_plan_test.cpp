@@ -235,6 +235,8 @@ int run_batch_plan_test() {
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
     using basalt::program::serve::drafts_ahead;
+    using basalt::program::serve::turing_draft_count;
+    using basalt::program::serve::TuringDraftRecovery;
     using Joint = std::vector<std::vector<double>>;
     using Rows = std::vector<int>;
 
@@ -242,6 +244,23 @@ int run_batch_plan_test() {
           "drafts_ahead returns 0 when max_window <= 1 without clamp UB");
     check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
           "drafts_ahead clamps to [max(T, 2), most - 1]");
+    TuringDraftRecovery recovery;
+    check(!recovery.observe(2, 2) && !recovery.observe(2, 2) && !recovery.observe(3, 3) &&
+              recovery.observe(2, 2) && recovery.observe(3, 3),
+          "Turing retries after four fully accepted windows and stays deep while they continue");
+    check(!recovery.observe(3, 2) && !recovery.observe(2, 2) && !recovery.observe(2, 2) &&
+              !recovery.observe(1, 1) && !recovery.observe(2, 2) && !recovery.observe(2, 2) &&
+              !recovery.observe(0, 0) && !recovery.observe(2, 2) && !recovery.observe(2, 2),
+          "A rejection, a short window or an ineligible round resets draft recovery");
+    check(turing_draft_count(3, 4, 3, 0, 2) == 3 && turing_draft_count(3, 4, 4, 3, 3) == 2,
+          "Turing waits for four offers before reducing depth");
+    check(turing_draft_count(3, 4, 5, 4, 4) == 3 && turing_draft_count(3, 4, 6, 4, 4) == 2,
+          "Turing keeps the third draft at 80 percent acceptance");
+    check(turing_draft_count(3, 4, 30, 10, 16) == 3 && turing_draft_count(3, 4, 32, 10, 17) == 2,
+          "Turing retries the third draft every 16 windows");
+    check(turing_draft_count(0, 4, 6, 0, 4) == 0 && turing_draft_count(2, 3, 6, 0, 4) == 2 &&
+              turing_draft_count(3, 8, 6, 0, 4) == 3 && turing_draft_count(4, 8, 6, 0, 4) == 4,
+          "Turing only caps three drafts in a four-row window");
 
     check(batch_shares({{0.9, 0.8, 0.7}}, 8) == Rows{8}, "one slot: its drafts' rows, then the rest of the cap");
     check(batch_shares({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 8) == Rows{5, 3},

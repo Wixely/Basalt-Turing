@@ -1,5 +1,6 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
+#include "basalt/core/conversation_store.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -81,8 +82,8 @@ Flow SessionRequest::prepare_image() {
             auto rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
             if (std::fread(rows->data(), sizeof(float), rows->size(), ef) != rows->size()) { bad = "short embeddings file"; break; }
             const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
-            b.hash = fnv1a(grid, sizeof grid);
-            b.hash = fnv1a(rows->data(), rows->size() * sizeof(float), b.hash);
+            b.hash = basalt::core::conversation_store_hash(grid, sizeof grid, 0);
+            b.hash = basalt::core::conversation_store_hash(rows->data(), rows->size() * sizeof(float), b.hash);
             b.rows = std::move(rows);
         }
         runtime_.req_imgs.push_back({i, b.hash});
@@ -175,6 +176,12 @@ Flow SessionRequest::read_to(int64_t to) {
         bool image = !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
+        if ((image || coalesce_mixed) && runtime_.o.image_prefill_yield_window && rt_.batch_running() && rt_.read_window_ready()) {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(500);
+            do {
+                if (!rt_.next_batch_window()) return Flow::error;
+            } while (Clock::now() < deadline && rt_.batch_running() && rt_.read_window_ready());
+        }
         if (coalesce_mixed) {
             std::vector<basalt::model::PrefillImageSpan> spans;
             int64_t last_img_end = at;
@@ -231,7 +238,16 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
-            r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
+            auto& session = rt_.session();
+            if (runtime_.o.image_prefill_beside && rt_.batch_running() && b.rows &&
+                session.prefill_embeddings_beside_supported()) {
+                bool failed = false;
+                r = run_beside([&] { return session.prefill_embeddings_beside(b.rows->data(), b.n_rows, at, b.grid); },
+                               failed, 128);
+                if (failed) return Flow::error;
+            } else {
+                r = session.prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
+            }
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -358,10 +374,17 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.live = nullptr;
     req.stop = nullptr;
     req.beside = true;
+    const auto result = run_beside([&] { return ses.prefill_chunk(req); }, failed, 0);
+    if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
+    return result;
+}
+
+basalt::model::Result SessionRequest::run_beside(const std::function<basalt::model::Result()>& read,
+                                                bool& failed, int64_t step_budget) {
     std::atomic<bool> done{false};
     basalt::model::Result res;
     std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
-        res = ses.prefill_chunk(req);
+        res = read();
         done.store(true, std::memory_order_release);
     });
     basalt::model::batch_capture_held().store(true);
@@ -370,19 +393,22 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    const auto step_credit = [&] {
+        return step_budget > 0 ? step_budget : basalt::model::step_tokens(rt_.last_round_rows);
+    };
+    credit.store(step_credit());
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                credit.load(std::memory_order_acquire) > step_credit() / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
+            credit.fetch_add(step_credit());
             basalt::core::progress_beat();
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
@@ -391,7 +417,6 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     }
     worker.join();
     credit.store(0);
-    if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }
 

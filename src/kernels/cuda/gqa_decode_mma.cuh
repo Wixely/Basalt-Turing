@@ -145,6 +145,12 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                                      kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
                 } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
+#if BASALT_CUDA_CC == 75
+                    kw = kv8_half8(*reinterpret_cast<const uint2*>(kv_head((const int8_t*)c8.k, c8.cs, ce, n_kv, kvh, HD) + d8),
+                                   kv_head((const uint16_t*)c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]);
+                    vw = kv8_half8(*reinterpret_cast<const uint2*>(kv_head((const int8_t*)c8.v, c8.cs, ce, n_kv, kvh, HD) + d8),
+                                   kv_head((const uint16_t*)c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]);
+#else
                     const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
                     const float sv = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
                     int8_t kb[8], vb[8];
@@ -158,6 +164,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     }
                     kw = *reinterpret_cast<uint4*>(kh);
                     vw = *reinterpret_cast<uint4*>(vh);
+#endif
                 } else {
                     kw = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                     vw = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
@@ -214,6 +221,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     kw = kv4_decode8(pk[j].x, psk[j]);
                     vw = kv4_decode8(pv[j].x, psv[j]);
                 } else if constexpr (I8) {
+#if BASALT_CUDA_CC == 75
+                    kw = kv8_half8(pk[j], psk[j]);
+                    vw = kv8_half8(pv[j], psv[j]);
+#else
                     const float sk = __half2float(__ushort_as_half(psk[j]));
                     const float sv = __half2float(__ushort_as_half(psv[j]));
                     int8_t kb[8], vb[8];
@@ -227,6 +238,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     }
                     kw = *reinterpret_cast<uint4*>(kh);
                     vw = *reinterpret_cast<uint4*>(vh);
+#endif
                 } else {
                     kw = pk[j];
                     vw = pv[j];

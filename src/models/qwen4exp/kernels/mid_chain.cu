@@ -643,6 +643,7 @@ MFn mid_pick(int T, int q, int z, int o, bool st = false) {
 }  // namespace
 
 void MID_FN(mid_chain_init)() {
+    if constexpr (BASALT_CUDA_CC == 75) return;
 #ifndef MID_VARIANT
     mid_chain_init_a3b();
 #endif
@@ -694,6 +695,7 @@ bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
 #endif
 
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
+    if constexpr (BASALT_CUDA_CC == 75) return false;
 #ifndef MID_VARIANT
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif

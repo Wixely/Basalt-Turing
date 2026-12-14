@@ -65,6 +65,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::image: o.images.push_back(text); break;
     case Flag::image_at: o.image_at.push_back(v.number); break;
     case Flag::image_pad_id: o.image_pad_id = v.number; o.image_pad_given = true; break;
+    case Flag::image_media_only_checkpoint: o.image_media_only_checkpoint = true; break;
+    case Flag::image_prefill_yield_window: o.image_prefill_yield_window = true; break;
+    case Flag::image_prefill_beside: o.image_prefill_beside = true; break;
     case Flag::greedy: o.greedy = true; break;
     case Flag::seed: {
         const std::string value = args.next(row.name);

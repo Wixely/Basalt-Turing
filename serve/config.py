@@ -620,6 +620,24 @@ def vision_setting(text: str) -> str:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def image_max_tokens(text: str) -> int:
+    """The resident image encoder's merged-token budget."""
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if not 64 <= value <= 4096:
+        raise argparse.ArgumentTypeError("image-max-tokens must be 64..4096")
+    return value
+
+
+def image_default_tokens(text: str) -> int:
+    try:
+        return image_max_tokens(text)
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError("image-default-tokens must be 64..4096") from None
+
+
 def image_url_host(text: str) -> str:
     """argparse type: HOST or HOST:PORT an image URL from another machine may name."""
     try:
@@ -700,7 +718,8 @@ def video_tokens(text: str) -> int:
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "cost": cost_rate, "video-tokens": video_tokens, "image-max-tokens": image_max_tokens,
+              "image-default-tokens": image_default_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 

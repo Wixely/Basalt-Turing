@@ -19,6 +19,9 @@
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
+#if BASALT_CUDA_CC == 75
+bool hc8_gr_read_multi(const FusedGrArgs*, int, int64_t, int64_t, void*) { return false; }
+#else
 namespace {
 
 constexpr int MT = kHc8MaxT;
@@ -380,4 +383,5 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     return true;
 }
 
+#endif
 }  // namespace basalt::kernels

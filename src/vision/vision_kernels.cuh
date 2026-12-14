@@ -79,6 +79,8 @@ void launch_qkv_axial(const float* g, const float* bias, const float* rope, __ha
 void launch_bias_scale_residual(float* x, const float* g, const float* bias, const float* scale, int n, int cols, cudaStream_t s);
 /// y[i] = bf16(x[i]) for i < count
 void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s);
+/// Convert BF16 product input to FP16 for the encoder's half-precision matrix path.
+void launch_bf16_to_fp16(const __nv_bfloat16* x, __half* y, size_t count, cudaStream_t s);
 
 // The pooled tower: 16-pixel patches of a picture on whole cells of k x k patches, the sequence in pool order (the cells in
 // raster order, a cell's k * k patches in raster order inside it), separate column and row position tables, RMS norms around

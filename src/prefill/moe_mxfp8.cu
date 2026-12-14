@@ -38,6 +38,7 @@ void ck(const char* what) {
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_CUDA_CC != 75
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -66,6 +67,8 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
+
+#endif
 
 __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ blk_off) {
     __shared__ int32_t bs[1024];
@@ -159,6 +162,7 @@ __global__ void quantize_mxfp8_kernel(const T* __restrict__ x, int64_t rows, int
 
 // ---------------------------------------------------------------------------------------- GEMM
 
+#if BASALT_CUDA_CC != 75
 struct GemmArgs {
     const uint8_t* base;
     const unsigned long long* blobs;
@@ -377,6 +381,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     }
 }
 
+#endif
+
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
@@ -456,6 +462,10 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+#if BASALT_CUDA_CC == 75
+    basalt::log::error("basalt", "prefill mxfp8: tensor core product requires Blackwell");
+    std::exit(1);
+#else
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
@@ -504,6 +514,7 @@ void run(const Product& p, void* stream) {
     else if (p.ids && !p.swiglu) gemm_kernel<true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
+#endif
 }
 
 }  // namespace basalt::prefill::mxfp8

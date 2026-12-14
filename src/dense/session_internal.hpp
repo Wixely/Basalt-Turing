@@ -56,6 +56,17 @@ public:
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
+    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
+        for (int i = 0; i < n; ++i) {
+            auto* se = dynamic_cast<Session*>(sessions[i]);
+            if (se == nullptr || &se->m_ != &m_) return fail("dense: a kept window belongs to another model");
+            if (!se->m_.o.kv_pool || se->drafter_ || se->block_) continue;
+            // A pooled session may keep its recurrent rows in shared scratch until settle.
+            if (Result r = se->settle(se->pend_pos_ + kept[i]); !r.ok()) return r;
+        }
+        return {};
+    }
+
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp
@@ -104,6 +115,9 @@ public:
 
     void images_done() override { m_.vision_detach(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override;
+    bool prefill_embeddings_beside_supported() const override { return !m_.split && !m_.prompt_split; }
+    Result prefill_embeddings_beside(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override;
+    Result prefill_image_rows(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid, bool beside);
 
     // The running state for the shared checkpoint transfer: the head {rope_delta, pos, tail_cell, valid} on the host,
     // then the regions the engine moves itself: the GDN state, the drafter's waiting row, and the block drafter's

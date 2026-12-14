@@ -10,7 +10,8 @@ namespace {
 // decodes the code bytes its own MMA B fragments need straight into FP16, so only their scales are decoded into
 // shared memory; the MMA path is then int8's with 4x the scale groups.
 constexpr int TILE = 16;                   // cells per warp tile
-constexpr int NWARP = THREADS / 32;
+constexpr int WARP_THREADS = BASALT_CUDA_CC == 75 ? 64 : THREADS;
+constexpr int NWARP = WARP_THREADS / 32;
 constexpr int QROW = HD * 2;               // bytes of one FP16 q row
 constexpr int KROW = HD;                   // bytes of one int8 K or V row
 constexpr int HALF_BYTES = TILE * KROW + TILE * 8;   // int8 K (or V) codes, then their scales (4 halves a cell)
@@ -31,17 +32,17 @@ constexpr int NV4_SCALE_OFF = NV4_RAW_BYTES;        // and the scales right afte
 // is consumed: the int8 block's shared memory then lets two blocks share an SM, as its registers do.
 template <int KIND>
 struct Smem3 {
+    static constexpr int PASSES = KIND == KV3_FP16 ? 1 : KIND == KV3_NVFP4 ? 4 : 2;
+    static constexpr int OSTRIDE = HD / PASSES + 16;
+    static constexpr int ROT_STAGE = 4 * (NWARP * 12 * OSTRIDE + 2 * 12 * (HD / PASSES)) / (2 * NWARP);
     static constexpr int STAGE = KIND == KV3_FP16 ? F16_TILE_BYTES
-                               : KIND == KV3_NVFP4 ? NVFP4_TILE_BYTES : HALF_BYTES;
+                               : KIND == KV3_NVFP4 ? (NVFP4_TILE_BYTES < ROT_STAGE ? ROT_STAGE : NVFP4_TILE_BYTES)
+                                                   : HALF_BYTES;
     alignas(16) unsigned char q[16 * QROW];
     alignas(16) unsigned char stage[NWARP][2][STAGE];
     float qmax[NWARP];
     float mw[NWARP][16];
     float lw[NWARP][16];
-    // the merge's rows overlay the stages, a slice of the dims at a time. NVFP4's slot is only its raw tile plus
-    // the scales, so it takes four passes to fit the rows under it.
-    static constexpr int PASSES = KIND == KV3_FP16 ? 1 : KIND == KV3_NVFP4 ? 4 : 2;
-    static constexpr int OSTRIDE = HD / PASSES + 16;   // merge row stride in floats
 };
 static_assert(NWARP * 12 * Smem3<KV3_FP16>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_FP16>::STAGE, "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_INT8>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_INT8>::STAGE, "merge rows overlay the stages");
@@ -75,21 +76,16 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
 }
 template <int BYTES>
 __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
-    const unsigned sa = smem_addr(smem);
-    if constexpr (BYTES == 16) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
-    } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 8 : 0));
-    }
+    ::basalt::kernels::shared_copy::load_zero<BYTES>(smem, gmem, valid);
 }
 __device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::);
+    ::basalt::kernels::shared_copy::commit();
 }
 __device__ __forceinline__ void cp_async_wait1() {
-    asm volatile("cp.async.wait_group 1;\n" ::);
+    ::basalt::kernels::shared_copy::wait<1>();
 }
 __device__ __forceinline__ void cp_async_wait0() {
-    asm volatile("cp.async.wait_group 0;\n" ::);
+    ::basalt::kernels::shared_copy::wait<0>();
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;
@@ -180,7 +176,7 @@ __device__ __forceinline__ uint16_t gate_out(float x, float y) {
 // rotations itself - q's in its prologue, the output's right before the gate - so the gated entry takes NVFP4 too;
 // GATE is true for the fp16, int8 and NVFP4 kinds.
 template <int KIND, bool GATE>
-__global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(WARP_THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
@@ -709,7 +705,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         __syncthreads();
-        for (int i = t; i < G * PD / 4; i += THREADS) {
+        for (int i = t; i < G * PD / 4; i += WARP_THREADS) {
             const int r = i / (PD / 4), dl = (i % (PD / 4)) * 4;
             float L = 0.0f;
             float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);

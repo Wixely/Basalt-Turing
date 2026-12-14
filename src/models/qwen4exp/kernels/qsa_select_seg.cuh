@@ -2,6 +2,7 @@
 // sequences: the seg kernel and the rg kernel.
 #pragma once
 
+#include "basalt/kernels/shared_copy.cuh"
 #include "qsa_select_common.cuh"
 
 #include "basalt/kernels/pdl.hpp"
@@ -115,11 +116,11 @@ struct XorTree<C, 0> {
 };
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+    ::basalt::kernels::shared_copy::load<16>(dst, src);
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_async_commit() { ::basalt::kernels::shared_copy::commit(); }
 template <int N>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void cp_async_wait() { ::basalt::kernels::shared_copy::wait<N>(); }
 
 // Block scores with the queries in registers (a lane holds its four dims of every head and query), a warp per key
 // block: the dot products of all NQ queries go through one transposed butterfly (XorTree) with no branch between the

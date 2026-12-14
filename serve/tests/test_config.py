@@ -519,6 +519,20 @@ class SamplingOptions(unittest.TestCase):
         self.assertEqual(sampling_items({"top_k": 0, "presence_penalty": 1.5}), ["pres=1.5"])
 
 
+class ImageBudget(unittest.TestCase):
+    def test_default_and_limit_are_model_settings(self):
+        a, *_ = parse([], {"server": {"vision": "0", "image-max-tokens": 1024,
+                                       "image-default-tokens": 512}})
+        self.assertEqual((a.image_max_tokens, a.image_default_tokens), (1024, 512))
+        a, *_ = parse(["--image-default-tokens", "256"], {"server": {"image-default-tokens": 512}})
+        self.assertEqual(a.image_default_tokens, 256)
+
+    def test_invalid_default_is_refused(self):
+        for value in ("63", "4097", "half"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                parse(["--image-default-tokens", value])
+
+
 class ThinkingBudget(unittest.TestCase):
     """reasoning-budget-tokens is the launch default for the request field of the same name; the field itself and
     what a budget does to a reply are covered in test_server's ThinkingBudget (Service level)."""
@@ -653,6 +667,8 @@ class EveryOption(unittest.TestCase):
             return "1"
         if act.type is video_tokens:
             return 1024
+        if act.dest in ("image_max_tokens", "image_default_tokens"):
+            return 512
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply

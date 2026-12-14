@@ -181,3 +181,153 @@ The prompt path's last position has the same top-1 on all four, KL at most 0.001
 prompt, where the prompt MLP reads its rows in FP4. For scale, the same reference run on the BF16
 model against the NVFP4 weights: 91 of 101 top-1, mean KL 0.01 on plain text and 0.18 on the chat prompt: the checkpoint's
 quantization, not the engine.
+
+## Turing NVFP4 block products
+
+Measured 2026-12-07; review 2026-12-14. The sm_75 integration converts
+NVFP4 weight planes to blocks in place. Prompt products use MMQ with Q8
+activations; decode uses Q8_1 rows with FP16 scales. Tensor scales,
+BF16 residual adds and the FFN gate/up/SwiGLU products have fused
+epilogues. The Blackwell reference path retains its existing arithmetic.
+
+The paired wikitext gate covers all 100 chunks and 25,500 scored rows
+with FP16 KV, context 4096, one running request and no drafting, on one
+RTX 8000 at 250 W. All dense weights stay on the GPU, with no expert
+tiers and the same idle API residency in both runs. BF16 reference PPL
+is 6.74111.
+
+| Backend | Mean KLD | Top-1 | PPL | KLD p99 | Maximum KLD |
+|---|---:|---:|---:|---:|---:|
+| Previous planes path | 0.0262384 | 92.8431% | 6.82859 | 0.264788 | 4.12963 |
+| Block products with Q8 activations | 0.0228112 | 93.2706% | 6.82810 | 0.226854 | 5.70311 |
+
+Paired percentile 95% intervals from 2,000 whole-chunk bootstrap draws,
+seed 42: KLD difference -0.00342727 [-0.00419380, -0.00264577],
+top-1 difference +0.427451 percentage points [0.223529, 0.639216],
+and candidate/baseline PPL ratio 0.999929 [0.997946, 1.002130].
+The mean KLD and top-1 improve; PPL remains within the paired error bar.
+Maximum KLD rises on the same existing outlier, chunk 80, position 380.
+Both backends have 13 rows with KLD above one.
+
+The command, run once per engine, is:
+
+```sh
+basalt-bench --model PACK --engine ENGINE --kld 100 --kld-t 1 \
+  --kld-base BASE --spec 1 --logs ROWS --power-label 250W -o json -- \
+  --kv fp16 --max-context 4096 --max-running 1
+```
+
+The reference SHA-256 is
+`9ffb3bd9ca44bd10b7fbf1f52b6691aad929778704299f084e65fdd19e482f30`.
+Baseline engine SHA-256:
+`5bc6de498a8b485007010353c74be557e6316e2997243c735aab627f42872f2b`.
+Candidate engine SHA-256:
+`d644eb435cf1d5369b045c0b44e003abeb5cc128955d35d65686a340161be454`.
+Source baseline: `4cb8b7550e0610259771ee8a65568c4bf172486f`, plus
+the retained `vector-qualified.patch`, SHA-256
+`08f5dec213658630d55ed81449b6224e1169f25c71d1c7d139451dc4c4c688d9`.
+
+The retained `vector-qualified-evidence.tar.xz` has SHA-256
+`b1ecb4b907f65519eee9f6a9077a7e2926b3ec7e33ebf76f66983948a9ec2772`.
+It contains the source patch, build commands, kernel parity, both complete
+row files, paired scorer source and output, reference checksums and
+telemetry. Peak sampled temperature is 60.56 C, with no sampled thermal
+slowdown. Blackwell forward instructions and relocation records match
+the previous build in the C++ compile check.
+
+Coverage is the full wikitext reference. The normal build reproduces all
+510 prefix-check rows, and its API checks pass. The
+[packing integration](../architecture/turing-packing.md) also reproduces
+all 510 rows and the checked greedy output, with a small measured lead
+over llama.cpp on all three performance fixtures. This is an integration
+identity check against the qualified build. Matching chat-suite reference coverage and Windows
+execution remain pending, owner TBD.
+
+## Turing multi-warp products
+
+Measured 2026-12-08; review 2026-12-15. Four warps per NVFP4 output row
+change the FP32 summation order while retaining the packed weights and
+activation bytes. The paired gate scores all 100 chunks and 25,500 rows
+at T=1, FP16 KV, context 4096 and one running request on one RTX 8000
+at 250 W. All dense weights remain on the GPU with no expert tiers.
+
+Mean KLD changes from 0.0228111742 to 0.02277483645 and top-1 agreement
+from 93.27058824% to 93.34117647%. Paired 95% intervals from 2,000
+whole-chunk bootstrap draws, seed 42, are [-0.00016220, 0.00008382] for
+the KLD difference, [-0.03137, 0.17647] percentage points for top-1, and
+[0.99947125, 1.00036023] for the candidate/baseline PPL ratio, whose
+estimate is 0.99992295. Aggregate quality meets the bar within the paired
+error bars. The worst KLD increases from 5.703110 to 6.030184 at chunk 80,
+position 380; rows above one increase from 13 to 14.
+
+The [matrix layout report](../architecture/turing-matrix-layouts.md) records
+the exact baseline and candidate hashes, configuration, commands and
+performance evidence. The normal integration reproduces the candidate's
+checked greedy output and 510 prefix quality rows. Matching chat-reference
+coverage and Windows execution remain pending, owner TBD.
+
+## Turing FP8 head
+
+Measured 2026-12-08; review 2026-12-15. Eight independent FP32 partial sums
+and wide FP8/BF16 loads change head rounding. The full paired wikitext
+gate against the same starting packing build covers 100 chunks and 25,500
+rows, with the four-warp products enabled. Mean KLD is 0.0227748436 versus
+0.0228111742; top-1 is 93.34117647% versus 93.27058824%.
+
+Whole-chunk bootstrap with 2,000 draws and seed 42 gives paired 95%
+intervals [-0.0001621976931, 0.00008383333962] for KLD difference,
+[-0.03137254902, 0.1764705882] percentage points for top-1, and
+[0.9994712576, 1.000360236] for the candidate/baseline PPL ratio,
+estimated at 0.9999229475. The aggregate bar passes within its error bars.
+The increased worst-row KLD and 14 rows above one remain as reported for
+the four-warp products. Chat-reference coverage remains pending.
+
+The command is the block-product gate above with `--kld 100 --kld-t 1`,
+the same BF16 reference checksum and pinned GPU placement at 250 W.
+The [head report](../architecture/turing-head.md) pins candidate and baseline
+hashes, full-gate evidence names, kernel parity, engine ABBA and integration
+identity. The normal combined binary matches all 510 prefix quality rows
+and the checked greedy output of the full-gate candidate.
+
+Turing [INT8 KV cache](turing-int8-cache.md) and
+[two-token MTP](turing-mtp.md) have separate parity, quality and timing reports.
+
+## Turing 512-row prompt option
+
+Checked 2026-12-13 on a Linux Quadro RTX 8000 48 GB at 250 W.
+`SANDSTONE_TURING_FFN_512=ON` selects the existing FP16 prompt path
+for NVFP4 gate, up and down products from 512 rows. The default is
+1,024. The choice applies to prompt chunks, so a 513-token text request
+can qualify when the last token runs separately. The 475-row vision
+configuration also changes other projections and is mutually exclusive
+with this option. Its FFN cache still requires that configuration.
+
+FP16 activation conversion and matrix accumulation can change the next
+token. In the [fixed-token comparison](../architecture/turing-medium-prompt.md#fixed-token-quality),
+the two cutoffs agreed on 126 of 128 top choices. Both predicted 93
+targets correctly. Mean KL from the default to the candidate was
+0.002782 nats. The candidate/default perplexity ratio was 1.0061
+(descriptive 95% interval 0.9765–1.0416). These are comparisons between
+two NVFP4 builds on excerpts from one document.
+
+We rebuilt both configurations from `a910662ae` plus the option patch
+and ran the [two-draft check](../architecture/turing-medium-prompt.md#two-draft-chat-and-code-check)
+with the same model, flags and eight prompts. Both reproduced the saved
+answers. We also compared a dispatcher briefing and a TypeScript response
+capped at 96 tokens each. The latter mostly repeated the input, so we
+asked for the function without the input table in a third request.
+Both builds produced the same 144-token answer including the stop token,
+with the expected three region names. All 363 generated IDs across
+the eleven requests matched. We did not execute the generated code.
+
+The [published chat reference set](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main)
+had no Qwen3.8-27B entry at review. The [WikiText reference](https://huggingface.co/datasets/jesdga/basalt-kld-bases/blob/main/qwen38-27b-bf16-base.kld)
+uses 512-token chunks and prefills only 256 rows. It cannot exercise
+this change. Paired BF16 qualification remains open. Review on 2026-12-20.
+
+The private archive contains the patch, commands, configuration checks,
+prompts, responses and GPU samples.
+
+- Default executable SHA-256 `395b143a3203371bb39e9b9b24826f486f48d4da14c1e7a692abf5ad28187300`
+- Opt-in executable SHA-256 `0a86582e454ffd61e4077540b478db0d16e8f73e49f0f23b64bd4d7c2ed5e794`
+- Archive SHA-256 `3de2ac857cc941a533367446f82c661adcb09c09b664ecf25e1f298418038f18`

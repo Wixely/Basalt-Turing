@@ -15,6 +15,7 @@
 namespace basalt::kernels {
 namespace {
 
+#if BASALT_CUDA_CC != 75
 // ---------------------------------------------------------------- a wide window in the int8-row form
 // More tokens than a tile: the read's stages as kernels over the whole window, each token's arithmetic the fused read's
 // (cn_x, the int8-row chains, cn_lo's, the up epilogue's), so a token's outputs are the same bits as in a tile.
@@ -278,6 +279,8 @@ __global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constan
 using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
                                    hc_wide_x_kernel<5>, hc_wide_x_kernel<6>, hc_wide_x_kernel<7>, hc_wide_x_kernel<8>};
+
+#endif
 
 }  // namespace
 }  // namespace basalt::kernels

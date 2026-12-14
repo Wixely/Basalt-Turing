@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))   # the real tokenizer
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.engine.errors import EngineDied  # noqa: E402
+from serve.engine.errors import EngineDied, EngineStartError  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
@@ -158,6 +158,35 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(self.chat()[0], 200)
         self.assertEqual(order, ["vision", "engine"])             # the encoder first, as at a start
         self.assertTrue(self.svc.vision.alive())
+
+    def test_failed_model_load_releases_vision_encoder(self):
+        class FakeVision:
+            running = False
+            starts = 0
+            stops = 0
+
+            def alive(self):
+                return self.running
+
+            def restart(self):
+                self.running = True
+                self.starts += 1
+
+            def unload(self):
+                self.running = False
+                self.stops += 1
+
+        self.assertEqual(self.svc.unload(), "unloaded")
+        self.svc.vision = FakeVision()
+
+        def fail_restart():
+            raise EngineStartError("model load failed")
+
+        self.engine.restart = fail_restart
+        with self.assertRaisesRegex(EngineStartError, "model load failed"):
+            self.svc.load()
+        self.assertEqual((self.svc.vision.starts, self.svc.vision.stops), (1, 1))
+        self.assertFalse(self.svc.vision.alive())
 
     def test_crashed_vision_sidecar_restarts_for_next_image(self):
         td = Path(tempfile.mkdtemp(prefix="basalt-vision-recover-"))

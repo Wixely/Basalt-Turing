@@ -44,7 +44,9 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
                                        b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
     }
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq :
+             kernels::nvfp4b::available && L.out.type == kTypeNvfp4Blocks ? b.x8 :
+             wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
 }
 
 }  // namespace

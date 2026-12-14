@@ -1,5 +1,6 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
+#include "basalt/core/conversation_store.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -268,8 +269,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 block.n_rows = rows_n;
                 block.grid = grid;
                 const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
-                block.hash = fnv1a(dims, sizeof dims);
-                block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
+                block.hash = basalt::core::conversation_store_hash(dims, sizeof dims, 0);
+                block.hash = basalt::core::conversation_store_hash(rows.data(), rows.size() * sizeof(float), block.hash);
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
                 handle = media_cache.put(std::move(block));
             }

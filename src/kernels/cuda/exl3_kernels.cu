@@ -4,6 +4,8 @@
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
 // kernels are Basalt's own.
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/half_mma.cuh"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"

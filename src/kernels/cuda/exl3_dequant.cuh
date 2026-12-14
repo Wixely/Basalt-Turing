@@ -18,11 +18,11 @@ namespace basalt::kernels {
 namespace {
 
 // One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
-// shared memory at once, a row's 129 floats apart so a warp's lanes, which take neighbouring rows, fall in different
-// banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
+// shared memory at once. A padded row stride avoids bank conflicts where the shared-memory limit permits it.
+// Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
 // inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
 // with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
-constexpr int kDqRow = kHad + 1;
+constexpr int kDqRow = kHad + (core::kCudaCC == 75 ? 0 : 1);
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows

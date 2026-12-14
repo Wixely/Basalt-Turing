@@ -102,7 +102,11 @@ struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Col
 // before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
 template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small(
+#if BASALT_CUDA_CC == 75
+    const uint8_t* activation, const uint8_t* weight, float* partials, int columns) {
+#else
     const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns) {
+#endif
     if (threadIdx.x == 0) trigger_dependents();
     using S = SmallDownSchedule<Sg, Columns, Stages>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK;
@@ -116,6 +120,24 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
     const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
     const int first_k = blockIdx.x % Sg::kSegmentPartitions * Steps;
     const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
+#if BASALT_CUDA_CC == 75
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+    for (int kt = 0; kt < Steps; ++kt) {
+        for (int off = threadIdx.x * 16; off < (Columns + Rows) * K; off += blockDim.x * 16) {
+            const bool input = off < Columns * K;
+            const int r = off / K - (input ? 0 : Columns);
+            const int k = off % K;
+            auto* dst = (input ? x : w) + r * K + fp8_mma_shared_byte<S>(r, k);
+            const auto* src = input ? activation + (token0 + r) * G::kTotal
+                                    : weight + (row + r) * G::kTotal;
+            shared_copy::load_zero<16>(dst, src + (first_k + kt) * K + k, !input || token0 + r < columns);
+        }
+        __syncthreads();
+        fp8_mma_compute_stage<S>(x, w, sum, warp, lane);
+        __syncthreads();
+    }
+#else
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
@@ -162,6 +184,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
         __syncwarp();
         if (lane == 0) cta_mbarrier_arrive(empty + stage);
     }
+#endif
 #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
         const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;

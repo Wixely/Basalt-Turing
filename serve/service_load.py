@@ -135,6 +135,8 @@ class ServiceLoad:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
         except EngineStartError as e:                   # a line, not a traceback; the router does not print it again
+            if self.vision is not None and hasattr(self.vision, "unload"):
+                self.vision.unload()
             print(f"[server] error: {self.model} did not load: {e}", flush=True)
             if e.log:
                 print(f"[server] engine log: {e.log}", flush=True)

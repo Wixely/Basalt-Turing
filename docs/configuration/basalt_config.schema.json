@@ -77,6 +77,8 @@
  "$defs": {
   "modelSettings": {
    "properties": {
+    "image-max-tokens": {"type": ["string", "number"], "description": "Maximum image tokens for a resident encoder (64..4096)"},
+    "image-default-tokens": {"type": ["string", "number"], "description": "Default image token budget for a resident encoder (64..image-max-tokens)"},
     "max-running": {"type": ["string", "number"], "description": "The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it."},
     "kv-pool": {"anyOf": [{"const": true}, {"type": ["string", "integer"]}], "description": "A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `\"300k\"`, `\"1M\"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `\"full\"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does."},
     "vision": {"type": ["string", "integer", "null"], "description": "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"},
@@ -239,6 +241,9 @@
     "image": {"type": ["string", "number"], "description": "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."},
     "image-at": {"type": ["string", "number"], "description": "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."},
     "image-pad-id": {"type": ["string", "number"], "description": "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."},
+    "image-media-only-checkpoint": {"type": "boolean", "description": "Cache the image boundary in place of its turn checkpoint"},
+    "image-prefill-yield-window": {"type": "boolean", "description": "Give ready decode requests a window before reading an image"},
+    "image-prefill-beside": {"type": "boolean", "description": "Allow image prefill alongside ready decode windows"},
     "prefill-until": {"type": ["string", "number"], "description": "Batch the first P prompt positions; run the rest teacher-forced."},
     "spec-corrupt": {"type": ["string", "number"], "description": "Replace every Nth draft with a wrong token, to test rejection."},
     "spec-oracle": {"type": ["string", "number"], "description": "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}

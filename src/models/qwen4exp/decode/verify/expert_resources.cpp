@@ -38,6 +38,7 @@ int Verifier::tile_type(int64_t l) const {
 }
 
 int Verifier::tile_format(int64_t l) const {
+    if constexpr (BASALT_CUDA_CC == 75) return 0;
     if (g_ == nullptr || g_->dense() || l < 0) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;

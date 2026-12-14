@@ -513,6 +513,11 @@ public:
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    virtual bool prefill_embeddings_beside_supported() const { return false; }
+    virtual Result prefill_embeddings_beside(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {
+        (void) rows; (void) n_rows; (void) pos; (void) grid;
+        return {Status::NotImplemented, "this model cannot read images beside decode windows"};
+    }
 };
 
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that

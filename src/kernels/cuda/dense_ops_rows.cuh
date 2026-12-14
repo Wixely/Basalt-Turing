@@ -68,15 +68,34 @@ __global__ void scale_values_kernel(float* __restrict__ y, const float* __restri
     if (i < n) y[i] *= *scale;
 }
 
+template <bool RowExponent>
+__device__ void swiglu_scaled_stage(const float* g, const float* u, const float* __restrict__ sg,
+                                    const float* __restrict__ su, const int* exponents, float* h,
+                                    int64_t rows, int64_t width, int64_t ld, int block) {
+    const int64_t i = (int64_t) block * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    float gv = g[r * ld + c], uv = u[r * ld + c];
+    if constexpr (RowExponent) {
+        gv = scalbnf(gv, exponents[r]);
+        uv = scalbnf(uv, exponents[r]);
+    }
+    gv *= sg ? *sg : 1.0f;
+    uv *= su ? *su : 1.0f;
+    h[i] = gv / (1.0f + expf(-gv)) * uv;
+}
 __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float* __restrict__ sg,
                                      const float* __restrict__ su, float* h, int64_t rows, int64_t width, int64_t ld) {
     pdl_launch_dependents();
     pdl_wait();
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * width) return;
-    const int64_t r = i / width, c = i % width;
-    const float gv = g[r * ld + c] * (sg ? *sg : 1.0f), uv = u[r * ld + c] * (su ? *su : 1.0f);
-    h[i] = gv / (1.0f + expf(-gv)) * uv;
+    swiglu_scaled_stage<false>(g, u, sg, su, nullptr, h, rows, width, ld, blockIdx.x);
+}
+__global__ void swiglu_scaled_rows_kernel(const float* g, const float* u, const float* __restrict__ sg,
+                                          const float* __restrict__ su, const int* exponents, float* h,
+                                          int64_t rows, int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    swiglu_scaled_stage<true>(g, u, sg, su, exponents, h, rows, width, ld, blockIdx.x);
 }
 
 // swiglu_scaled_kernel without scales, its rows as bf16 (bitwise swiglu_scaled then window_gemm's pack)
@@ -104,6 +123,7 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
+#if BASALT_CUDA_CC != 75
 constexpr int RD_T = 16, RD_N = 48;
 __device__ __forceinline__ unsigned tf32_of(float f) {
     unsigned r;
@@ -302,6 +322,7 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     }
 }
 
+#endif
 constexpr int FD_T = 32, FD_N = 64, FD_K = 16;
 __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -359,6 +380,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // of a block read the same weights, so those come from L1.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
+#if BASALT_CUDA_CC != 75
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
@@ -469,6 +491,8 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+
+#endif
 
 }  // namespace
 }  // namespace basalt::kernels

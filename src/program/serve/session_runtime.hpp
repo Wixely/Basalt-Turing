@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -325,6 +326,8 @@ private:
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
+    basalt::model::Result run_beside(const std::function<basalt::model::Result()>& read, bool& failed,
+                                    int64_t step_budget);
     bool yield_admission();
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;

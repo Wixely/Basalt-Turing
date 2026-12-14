@@ -1,8 +1,11 @@
 // src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/kernels/half_mma.cuh"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/shared_copy.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -236,8 +239,23 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
     return (size_t) splits * T * n_head * (HD + 2);   // the splits' rows, then their (max, sum) pairs
 }
 
+size_t gqa_prompt_workspace_floats(int64_t T, int n_head, int n_kv, int64_t cells, int splits) {
+#if BASALT_CUDA_CC == 75
+    (void)T; (void)n_head; (void)splits;
+    return (size_t)cells * n_kv * HD;
+#else
+    (void)n_kv; (void)cells;
+    return gqa_prompt_split_floats(T, n_head, splits);
+#endif
+}
+
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
+#if BASALT_CUDA_CC == 75
+    if (T <= 0) return;
+    launch_prompt_q8(reinterpret_cast<const __nv_bfloat16*>(q), q8, n_head, n_kv, pos0, T,
+                     reinterpret_cast<__nv_bfloat16*>(out), (cudaStream_t) stream, far_kv, split_scratch, split_floats);
+#else
     if (T <= 0) return;
     if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
         basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
@@ -255,6 +273,7 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
     else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
     check("gqa_prompt_attn_bf16");
+#endif
 }
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
@@ -266,6 +285,13 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 75
+    if (q8.k) {
+        launch_prompt_q8(q, q8, n_head, n_kv, pos0, T, out, st, far_kv, split_scratch, split_floats);
+        return;
+    }
+    {
+#else
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
@@ -274,10 +300,11 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
     } else {
+#endif
         static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
         const int dev = opt_in_device();
         if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
+            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptF16Smem)) !=
                 cudaSuccess) {
                 basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
                 std::exit(1);
@@ -286,7 +313,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         }
         const int pb = PROWS / (n_head / n_kv);
         const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
+        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptF16Smem), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");

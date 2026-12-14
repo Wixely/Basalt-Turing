@@ -51,7 +51,8 @@ class ChatRoutes:
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                             image_access=self._image_access())
+                                             image_access=self._image_access(),
+                                             **({"image_max_tokens": req["image_max_tokens"]} if "image_max_tokens" in req else {}))
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         chunks = primed(self.svc.monitor.capture(
@@ -242,7 +243,8 @@ class ChatRoutes:
         self.svc.load()
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
-                                                 image_access=self._image_access())
+                                                 image_access=self._image_access(),
+                                             **({"image_max_tokens": req["image_max_tokens"]} if "image_max_tokens" in req else {}))
         except ResponsesError:
             raise
         except ValueError as e:                          # too long for the context, or an image without vision
@@ -274,7 +276,8 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                             image_access=self._image_access())
+                                             image_access=self._image_access(),
+                                             **({"image_max_tokens": req["image_max_tokens"]} if "image_max_tokens" in req else {}))
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         events = primed(self.svc.monitor.capture(

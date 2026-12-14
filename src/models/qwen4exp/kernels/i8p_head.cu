@@ -3,6 +3,7 @@
 // A warp takes a row at a time, lane L its blocks L and L + 32 (the planes' bytes of a row read in coalesced runs), the
 // next row loaded while this one is computed.  The window's activations sit in shared memory per block half, so the
 // lanes' 16-byte reads are contiguous.
+#include "basalt/kernels/turing_warp.cuh"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p.cuh"
@@ -92,7 +93,7 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
     for (int j = 0; j < NC; ++j) {
         int v = dot_block(q[0], sx[j][0][lane], sx[j][1][lane], 0);
         v = dot_block(q[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
-        s[j] = __reduce_add_sync(0xffffffffu, v);
+        s[j] = ::basalt::kernels::warp_add(v);
     }
 }
 
@@ -231,8 +232,8 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
                     sabs = __dp4a((int) __vabs4((unsigned) vv[c]), 0x01010101, sabs);
                 }
             }
-        sum = __reduce_add_sync(0xffffffffu, sum);
-        sabs = __reduce_add_sync(0xffffffffu, sabs);
+        sum = ::basalt::kernels::warp_add(sum);
+        sabs = ::basalt::kernels::warp_add(sabs);
         if (lane == 0) {   // sum_{x<0} x = (sum - sum |x|) / 2, sum_{x>0} x = (sum + sum |x|) / 2: both exact
             off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
             off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
@@ -256,7 +257,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
         for (int j = 0; j < NC; ++j) {
             int v = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
             v = dot_block(h[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
-            v = __reduce_add_sync(0xffffffffu, v);
+            v = ::basalt::kernels::warp_add(v);
             if (lane == j) c = v;
         }
         if (lane < NC) {
@@ -289,7 +290,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = ::basalt::kernels::warp_add(v[i]);
         unsigned run = 0, row_v = 0;
         int rw = -1;
 #pragma unroll

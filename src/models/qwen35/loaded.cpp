@@ -64,6 +64,9 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
 dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
                            int64_t kv_resident, bool prefer_mtp = false) {
+#if BASALT_CUDA_CC == 75
+    prefer_mtp = true;
+#endif
     const auto has = [&](const char* name) {
         for (const TensorInfo& t : gg.tensors())
             if (t.name == name) return true;

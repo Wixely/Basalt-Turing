@@ -1,3 +1,5 @@
+#include "basalt/kernels/turing_warp.cuh"
+#include "basalt/kernels/shared_copy.cuh"
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -196,7 +198,7 @@ void warm_prompt_kernels() {
     basalt::kernels::gdn_prompt_warm();
     basalt::kernels::native_qsa_indexer_warm();
     basalt::kernels::qsa_prompt_union_warm();
-    fp4::warm();
+    if constexpr (fp4::kNative) fp4::warm();
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     switch (shape_index()) {

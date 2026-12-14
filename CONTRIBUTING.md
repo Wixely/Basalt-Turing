@@ -1,3 +1,16 @@
+# Contributing to Basalt for Turing
+
+Sandstone adds a Turing main GPU backend to Basalt. This fork accepts
+changes for that backend alongside the upstream Blackwell path. See
+the [tested configuration](README.md#linux-quick-start) and report which
+GPU, build settings and model you used. Open issues and pull requests
+on Wixely/Basalt-Turing for changes specific to this fork.
+
+The upstream guidelines follow. Their Blackwell-only scope applies to
+upstream Basalt. Keep the two implementations behind shared interfaces.
+
+---
+
 # Contributing to Basalt
 
 Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.

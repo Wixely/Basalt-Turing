@@ -52,11 +52,25 @@ unsigned hc_fused_pub_arrivals() { return NRT; }
 }  // namespace basalt::kernels
 
 #include "hc_fused_wide.cuh"
+#if BASALT_CUDA_CC != 75
 #include "hc_fused_wide_hc8.cuh"
+#endif
 #include "hc_fused_hc8.cuh"
 
 namespace basalt::kernels {
 
+#if BASALT_CUDA_CC == 75
+#ifndef HC_FUSED_VARIANT
+bool hc_fused_supported() { return false; }
+void hc_fused_init() {}
+void hc_fused_set_debug(unsigned long long*) {}
+void hc_fused_read(const HcFusedArgs& a, void* stream) {
+    if (a.n_embd == 2048 && hc_fp8_mix_read(a, stream)) return;
+    basalt::log::error("basalt", "Turing requires the 2048-wide FP8 hyper-connection weights");
+    std::abort();
+}
+#endif
+#else
 #ifdef HC_FUSED_VARIANT
 bool hc_fused_supported_a3b() { return dev_info().ok; }
 void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
@@ -268,6 +282,7 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     }
 }
 
+#if BASALT_CUDA_CC != 75
 // A wide window in the 8-bit copy form (hc8): the stages as kernels over the whole window, matching hc_fused_read_tile
 // bit for bit.
 static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
@@ -349,6 +364,8 @@ static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
     }
 }
 
+#endif
+
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
 // run side by side: a tile's CTAs take the SMs the previous tile's leave (programmatic launch), and each tile waits on
@@ -387,10 +404,12 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         hc_fused_read_wide(a, stream);
         return;
     }
+#if BASALT_CUDA_CC != 75
     if (a.i8_down == nullptr && a.i8_up == nullptr && a.pub_ctr == nullptr && a.T <= kHcMaxWindow) {
         hc_fused_read_wide_hc8(a, stream);
         return;
     }
+#endif
     if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
         std::exit(1);
@@ -446,5 +465,6 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
 }
 #endif
 
+#endif
 #endif
 }  // namespace basalt::kernels

@@ -35,6 +35,28 @@ void ck(const char* what) {
     }
 }
 
+#if BASALT_CUDA_CC == 75
+__global__ void gemm_turing(Segment seg, const int8_t* act, const float* scales, int64_t cols, int64_t tokens,
+                            int64_t ad, int64_t wd, Epilogue epi) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t token = i / seg.rows, row = i % seg.rows;
+    if (token >= tokens) return;
+    const auto* x = reinterpret_cast<const int*>(act + token * cols);
+    const auto* w = reinterpret_cast<const int*>(seg.w + row * cols);
+    float sum = 0.0f;
+    for (int64_t k = 0; k < cols / 32; ++k) {
+        int dot = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dot = __dp4a(x[k * 8 + j], w[k * 8 + j], dot);
+        const float d = __half2float(reinterpret_cast<const __half*>(seg.w_scales_t)[k * wd + row]);
+        sum = fmaf((float) dot, scales[k * ad + token] * d, sum);
+    }
+    const int64_t out = token * seg.ld_dst + row;
+    if (epi == Epilogue::StoreBF16) reinterpret_cast<__nv_bfloat16*>(seg.dst)[out] = __float2bfloat16_rn(sum);
+    else if (epi == Epilogue::Add) seg.dst[out] += sum;
+    else seg.dst[out] = sum;
+}
+#else
 struct alignas(64) TmaDesc {
     unsigned long long w[16];
 };
@@ -429,6 +451,8 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     }
 }
 
+#endif
+
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
                                                int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
     const int64_t nb = cols >> 5;
@@ -542,6 +566,7 @@ __global__ void transpose_scales_kernel(const uint16_t* __restrict__ src, int64_
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~size_t(15); }
 
+#if BASALT_CUDA_CC != 75
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -575,6 +600,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     }
     std::memcpy(out, &m, sizeof m);
 }
+#endif
 
 }  // namespace
 
@@ -665,15 +691,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-    static std::atomic<bool> configured[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
-        cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
-        configured[dev].store(true, std::memory_order_release);
-    }
-    int tiles_128 = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
@@ -683,8 +700,27 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                                (long long) w_cols, (long long) s.ld_dst);
             std::exit(1);
         }
-        tiles_128 += (int) ((s.rows + 127) / 128);
     }
+#if BASALT_CUDA_CC == 75
+    constexpr unsigned threads = 128;
+    const auto* codes = static_cast<const int8_t*>(act);
+    const auto* scales = reinterpret_cast<const float*>(codes + scale_off(rows, w_cols));
+    for (int i = 0; i < nseg; ++i) {
+        const unsigned blocks = (unsigned) ((seg[i].rows * rows + threads - 1) / threads);
+        gemm_turing<<<blocks, threads, 0, (cudaStream_t) stream>>>(seg[i], codes, scales, w_cols, rows,
+                                                                 act_scale_ld(rows), scale_plane_ld(seg[i].rows), epi);
+    }
+#else
+    static std::atomic<bool> configured[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
+        cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
+        cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
+        configured[dev].store(true, std::memory_order_release);
+    }
+    int tiles_128 = 0;
+    for (int i = 0; i < nseg; ++i) tiles_128 += (int) ((seg[i].rows + 127) / 128);
     const int tok_128 = (int) ((rows + 127) / 128);
     const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
     const int bt = use_128 ? 128 : 64;
@@ -715,6 +751,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     } else {
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);
     }
+#endif
     ck("gemm");
 }
 

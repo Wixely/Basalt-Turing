@@ -6,6 +6,7 @@
 
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"

@@ -1,5 +1,6 @@
 // src/vision/vision_kernels.cu - see vision_kernels.cuh.
 #include "vision_kernels.cuh"
+#include "basalt/kernels/half_mma.cuh"
 
 #include <cstdint>
 
@@ -8,7 +9,7 @@ namespace basalt::vision {
 namespace {
 
 constexpr int E = 1152, H = 16, D = 72, DP = 80;   // the 1152-wide towers: 16 heads of 72, padded to 80
-constexpr int BQ = 64, BK = 64;
+constexpr int BK = 64;
 
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
@@ -116,9 +117,7 @@ __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* r
 }
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    kernels::half_mma::f32(c, a[0], a[1], a[2], a[3], b0, b1);
 }
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
@@ -126,10 +125,10 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// Flash attention, one head and 64 queries a block (4 warps, 16 query rows each), the queries [q_begin, q_end) over all n
+// Flash attention, one head and BQ queries a block (16 query rows per warp), the queries [q_begin, q_end) over all n
 // keys.  QK^T over the HDP (zero-padded) columns in HDP / 16 k-steps; P.V over the HD real columns in HD / 8 n-tiles.
-template <int HD, int HDP>
-__global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+template <int HD, int HDP, int BQ>
+__global__ void __launch_bounds__(BQ * 2) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
                                                     int q_begin, int q_end, float scale_log2) {
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
@@ -434,6 +433,11 @@ __global__ void to_bf16_k(const float* x, __nv_bfloat16* y, size_t count) {
     if (i < count) y[i] = __float2bfloat16_rn(x[i]);
 }
 
+__global__ void bf16_to_fp16_k(const __nv_bfloat16* x, __half* y, size_t count) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) y[i] = __float2half_rn(__bfloat162float(x[i]));
+}
+
 // ---- the pooled tower -------------------------------------------------------------------------------------------------
 constexpr int PPAIRS = 36, PHALF = 18;   // rotated pairs a head, and a half's (one axis)
 
@@ -584,9 +588,16 @@ void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, _
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
                       int head_dim, float scale_log2, cudaStream_t s) {
-    const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H);
-    if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
-    else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+#if BASALT_CUDA_CC == 75 && defined(SANDSTONE_TURING_VISION_FP16)
+    if (head_dim != 64) {
+        const dim3 grid(blocks((size_t) (q_end - q_begin), 128), H);
+        attention_k<D, DP, 128><<<grid, 256, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+        return;
+    }
+#endif
+    const dim3 grid(blocks((size_t) (q_end - q_begin), 64), H);
+    if (head_dim == 64) attention_k<64, 64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    else attention_k<D, DP, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
 }
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s) {
     bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);
@@ -640,6 +651,9 @@ void launch_bias_scale_residual(float* x, const float* g, const float* bias, con
 }
 void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s) {
     if (count > 0) to_bf16_k<<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+}
+void launch_bf16_to_fp16(const __nv_bfloat16* x, __half* y, size_t count, cudaStream_t s) {
+    if (count > 0) bf16_to_fp16_k<<<blocks(count, 256), 256, 0, s>>>(x, y, count);
 }
 
 void launch_pool_patch_rows(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows, int n, cudaStream_t s) {

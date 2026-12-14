@@ -7,15 +7,28 @@ namespace basalt::program::serve {
 Flow Request::begin_quality_gate(const std::string& base, const std::string& out, int most_rows) {
     ppl = nullptr;
     if (req_ppl < 0 && req_score < 0) return Flow::proceed;
+    if (geni && req_ppl >= 0) {
+        std::printf("ERR ppl: text only\n");
+        return Flow::next;
+    }
     std::string pe2;
     PplGate::configure(base, out);
     ppl = &PplGate::get();
     const bool begun = req_score >= 0 ? ppl->begin_stream(ids.data(), n, req_score, req_score_top, runtime_.n_vocab, pe2)
                                       : ppl->begin(req_ppl, ids.data(), n, runtime_.n_vocab, pe2);
-    if (geni || !begun) {
-        std::printf("ERR %s\n", geni ? "ppl: text only" : pe2.c_str());
+    if (!begun) {
+        std::printf("ERR %s\n", pe2.c_str());
         ppl = nullptr;
         return Flow::next;
+    }
+    if (geni) {
+        const int64_t vpad = runtime_.o.video_pad_id;
+        for (int64_t i = req_score + 1; i < n; ++i)
+            if (ids[(size_t) i] == runtime_.o.image_pad_id || (vpad >= 0 && ids[(size_t) i] == vpad)) {
+                std::printf("ERR score: media tokens must be in the prompt\n");
+                ppl = nullptr;
+                return Flow::next;
+            }
     }
     if (req_score >= 0) {   // the prompt is the stream up to the first scored row; the rest is forced
         n = (decltype(n)) (req_score + 1);

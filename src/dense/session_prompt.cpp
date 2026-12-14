@@ -79,10 +79,37 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 }
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) {
+    return prefill_image_rows(rows, n_rows, pos, image_grid, false);
+}
+
+Result Session::prefill_embeddings_beside(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) {
+    return prefill_image_rows(rows, n_rows, pos, image_grid, true);
+}
+
+Result Session::prefill_image_rows(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid, bool beside) {
+    const core::OnDevice on(m_.dev);
     if (n_rows == 0) return {};
     if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
+    const cudaStream_t ps = beside ? m_.pre_stream : st_.stream;
+    if (beside) {
+        cudaEventRecord(m_.pre_in, st_.stream);
+        cudaStreamWaitEvent(ps, m_.pre_in, 0);
+    }
+    struct OnPrompt {
+        SessionState& state;
+        Model& model;
+        cudaStream_t own, prompt;
+        bool beside;
+        ~OnPrompt() {
+            if (!beside) return;
+            cudaEventRecord(model.pre_out, prompt);
+            cudaStreamWaitEvent(own, model.pre_out, 0);
+            state.stream = own;
+        }
+    } on_prompt{st_, m_, st_.stream, ps, beside};
+    st_.stream = ps;
     // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
     const int64_t p = pos + st_.rope_delta;
     const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
@@ -99,7 +126,7 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
             pos3[(size_t) t * 3 + 2] = (int32_t) (grid ? p + j % nx : p + j);
         }
         std::string err;
-        if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
+        if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err, beside)) return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         at += n;
     }

@@ -429,6 +429,12 @@ image-at.doc_in = "image"
 image-pad-id.flag = {value = "N", type = "i64", default = -1}
 image-pad-id.help = "--serve: the prompt token that stands for a picture's rows (default the pack's)"
 image-pad-id.doc_in = "image"
+image-media-only-checkpoint.flag = {}
+image-media-only-checkpoint.help = "Cache the image boundary in place of its turn checkpoint"
+image-prefill-yield-window.flag = {}
+image-prefill-yield-window.help = "Give ready decode requests a window before reading an image"
+image-prefill-beside.flag = {}
+image-prefill-beside.help = "Allow image prefill alongside ready decode windows"
 prefill-until.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp"]}
 prefill-until.help = "batch the first N prompt positions; the rest run teacher-forced"
 prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions; run the rest teacher-forced."}
@@ -443,6 +449,11 @@ list-flags.flag = {command = true}
 list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}
 
 [server]
+image-max-tokens.flag = {value = "N", type = "image-max-tokens", scope = "entry"}
+image-max-tokens.help = "Maximum image tokens for a resident encoder (64..4096)"
+image-default-tokens.flag = {value = "N", type = "image-default-tokens", scope = "entry"}
+image-default-tokens.help = "Default image token budget for a resident encoder (64..image-max-tokens)"
+
 mock-engine.flag = {action = "switch"}
 mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
 mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}
