@@ -311,7 +311,8 @@ struct Sliced {
     static constexpr int kRowsPerLoaderWarp = KW > kRows ? 1 : kRows / KW;
     static constexpr int kScaleBytesPerRow = kBlockK / 16;
     static constexpr int kStageBytes = kRows * kBlockK + KW * Cap * kWarpK * 2 + kRows * kScaleBytesPerRow;
-    static constexpr int kStages = 2 * kStageBytes <= 99 * 1024 ? 2 : 1;
+    static constexpr int kSharedLimit = (BASALT_CUDA_CC == 75 ? 64 : 99) * 1024;
+    static constexpr int kStages = 2 * kStageBytes <= kSharedLimit ? 2 : 1;
 };
 
 template <class S>
