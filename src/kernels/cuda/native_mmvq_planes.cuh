@@ -413,9 +413,10 @@ int sm_count() {
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+    const bool gemv = ncols <= 3 || BASALT_CUDA_CC == 75;
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
-    if (ncols > 16) {
+    if (!gemv && ncols > 16) {
         constexpr int sr[3] = {128, 64, 64}, sc[3] = {64, 64, 32};
         for (int c = 0; c < 3 && shape == 3; ++c) {
             long blocks = 0;
@@ -423,7 +424,7 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -436,11 +437,19 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         a.y[i] = y[k];
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (ncols <= 3) {
-        switch (ncols) {
-        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+    if (gemv) {
+        const dim3 grid{unsigned(end)}, block{128};
+        for (int c0 = 0; c0 < ncols; c0 += 3) {
+            SegArgs chunk = a;
+            for (int i = 0; i < 3; ++i) {
+                chunk.x[i] += (size_t) c0 * (n_in / 32);
+                chunk.y[i] += (size_t) c0 * a.n_out[i];
+            }
+            switch (std::min(ncols - c0, 3)) {
+            case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, grid, block, 0, s, w, chunk, n_in, softcap); break;
+            case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, grid, block, 0, s, w, chunk, n_in, softcap); break;
+            default: launch_pdl(native_q8p_chain_gemv_kernel<3>, grid, block, 0, s, w, chunk, n_in, softcap); break;
+            }
         }
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
