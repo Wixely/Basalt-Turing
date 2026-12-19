@@ -27,6 +27,24 @@ bin/basalt --serve --model Qwen4-35B-A3B-NVFP4.basalt \
 
 The test used CUDA 13.0 and CMake 3.31.12. All 16.9 GiB of expert weights fit in VRAM. The PLE table occupied 11,520,258,048 bytes of host RAM. The engine reported 7,239 MiB of VRAM free after loading alongside the existing services.
 
+## DFlash2 drafting
+
+On one Turing GPU, a Qwen4 pack with a bundled DFlash2 drafter uses it
+by default with the equivalent of `--spec 4`. Remove `--spec 0` from the
+command above to use that default. Keep `--spec 0`, or set `"spec": 0` in
+the model's server config, to turn drafting off. An explicit `--drafter`
+selects the drafter to use.
+
+On the RTX 8000 at 250 W, one warm pass over 10 mixed text prompts
+produced the same 573 greedy output tokens with `--spec 0` and with
+`--drafter dflash2 --spec 4`. Total request time fell from 8.55 s to
+6.77 s (20.8%). Nine prompts sped up, and the story took 2.8% longer.
+Both runs used the same NVFP4 pack and the settings
+above with `--ple-io direct`, temperature 0 and seed 42. The prompts
+covered arithmetic, extraction, structured output, code, summarization
+and short-form writing. This test covers greedy text at a 4,096-token
+context.
+
 ## Short comparison on 2026-12-13
 
 One Quadro RTX 8000, 48 GB, 250 W, Linux x86-64. Both runs used a 4,096-token context, FP16 K/V, one active request, greedy sampling, seed 42, no prompt reuse and no drafting. Each prompt used Qwen4's empty thinking block `<think></think>` with no intervening whitespace. We sent the same token IDs to both engines.
@@ -61,9 +79,8 @@ With the original short-read path and automatic prefill size, Sandstone took 759
 Both engines translated the greeting as “Buenos días” but formatted and continued the story differently. In two separate greedy checks both returned exactly `391` for 17 × 23 and extracted `VIOLET-783154`. The two checks and the four matching 32-token sequences are a smoke test. They do not measure broader accuracy.
 
 The Turing checks covered expert decode parity, NVFP4 prompt MMQ,
-hyper-connections and sparse attention. Qwen4 speculative decoding, long
-contexts and sustained API serving remain open. The short image API
-test below used the same build.
+hyper-connections and sparse attention. Long contexts and sustained API
+serving remain open. The short image API test below used the same build.
 
 ## Text accuracy and reasoning
 

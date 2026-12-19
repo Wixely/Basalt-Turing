@@ -2,6 +2,7 @@
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
 #include "basalt/model/memory_plan.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
 #include "models/qwen4exp/meta.hpp"
 
@@ -89,7 +90,6 @@ public:
                     int& code) const override {
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
     }
-    // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
         core::ModelFile file;
@@ -97,7 +97,8 @@ public:
         if (o.model.empty() || !file.open(o.model, err)) return 0;
         core::ModelSources srcs;
         core::model_sources(file, srcs);
-        return !srcs.dflash2.empty() || (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) ? 8 : 0;
+        const auto& opts = static_cast<const Options&>(o);
+        return cli::default_spec(opts, cli::select_drafter(opts, srcs));
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));

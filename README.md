@@ -23,7 +23,7 @@ earlier dashboard.
 | Model | Tested on Linux x86-64 | Build target |
 | --- | --- | --- |
 | Qwen3.8-27B | Text and chat, multi-token prediction (MTP), image questions and image checkpoint reuse. A separate text benchmark processed nearly 256K input tokens. | `qwen35` |
-| [Qwen4-35B-A3B](docs/sandstone-qwen4.md) | Experimental text and image question answering. The tests used a 4,096-token context and drafting off. | `qwen4exp` |
+| [Qwen4-35B-A3B](docs/sandstone-qwen4.md) | Experimental text and image question answering, with DFlash2 drafting by default for compatible packs on one Turing GPU. | `qwen4exp` |
 
 Qwen3.8 vision uses a [separate opt-in API](docs/architecture/turing-vision-opt-in.md)
 with one request at a time. The [Turing backend notes](docs/architecture/turing.md)

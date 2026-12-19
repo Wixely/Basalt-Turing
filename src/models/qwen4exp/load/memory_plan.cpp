@@ -7,6 +7,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -136,9 +137,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     c.weights += core::cuda_malloc_bytes(head);
-    // the block drafter where one card runs the whole stack and speculation is on (run_engine; the default --spec is 8)
-    const bool dflash2 = !srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
-    if (dflash2) {
+    if (o.plan_spec >= 2 && cli::select_drafter(o, srcs) == cli::Drafter::Dflash2) {
         core::Dflash2Config dc;
         if (!core::Dflash2Config::from_meta(meta, g, srcs.dflash2.bytes, dc, err)) {
             p.reason = "qwen4exp: " + err;
@@ -147,7 +146,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const core::Json* d2 = meta.get("dflash2");
         const core::Json* d2t = d2 ? d2->get("tensors") : nullptr;
         const uint64_t book = tensor_bytes(d2t, "candidate_selector.predecessor_codebook");
-        const uint64_t all = core::Dflash2Drafter::plan_bytes(dc, g, sessions, window_rows(o), srcs.dflash2.bytes, head);
+        Options draft_opts = o;
+        draft_opts.spec = o.plan_spec;
+        cli::normalize_speculation_options(draft_opts);
+        const uint64_t all = core::Dflash2Drafter::plan_bytes(dc, g, sessions, window_rows(draft_opts), srcs.dflash2.bytes, head);
         c.weights += core::cuda_malloc_bytes(srcs.dflash2.bytes - 2 * book);
         c.workspace += all - srcs.dflash2.bytes;
         p.host.pinned += 2 * book;

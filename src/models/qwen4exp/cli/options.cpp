@@ -2,6 +2,7 @@
 #include "options.hpp"
 #include "../../../program/cli/help.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -29,12 +30,37 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
     return {key + ".prof"};
 }
 
+static bool turing_one_card(const Options& o) {
+    return core::kCudaCC == 75 && o.gpus.mode == program::GpuMode::One;
+}
+
+Drafter select_drafter(const Options& o, const core::ModelSources& srcs) {
+    const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+    const bool has_dflash2 = !srcs.dflash2.empty();
+    const bool split = o.gpus.mode == program::GpuMode::Split;
+    const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
+    if (o.drafter.empty() && has_dflash2 && turing_one_card(o)) return Drafter::Dflash2;
+    if (!split && has_mtp && !srcs.dmtp.empty() && (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack)))
+        return Drafter::Dmtp;
+    if (!split && has_dflash2 && (o.drafter == "dflash2" || (o.drafter.empty() && (whole_stack || !has_mtp))))
+        return Drafter::Dflash2;
+    return has_mtp ? Drafter::Mtp : Drafter::None;
+}
+
+int default_spec(const Options& o, Drafter drafter) {
+    if (drafter == Drafter::None) return 0;
+    return turing_one_card(o) && drafter == Drafter::Dflash2 ? 4 : 8;
+}
+
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Built-in defaults for what is given nowhere: the fastest settings that need no knowledge of the machine.
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
+    if (!o.spec_given) {
+        const auto drafter = !o.dflash2.empty() ? Drafter::Dflash2 : !o.mtp.empty() ? Drafter::Mtp : Drafter::None;
+        o.spec = default_spec(o, drafter);
+    }
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;
