@@ -78,7 +78,8 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     return {};
 }
 
-Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) {
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
+                                   const model::PrefillCallbacks&) {
     return prefill_image_rows(rows, n_rows, pos, image_grid, false);
 }
 

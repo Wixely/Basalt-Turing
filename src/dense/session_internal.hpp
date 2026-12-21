@@ -56,17 +56,6 @@ public:
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
-    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
-        for (int i = 0; i < n; ++i) {
-            auto* se = dynamic_cast<Session*>(sessions[i]);
-            if (se == nullptr || &se->m_ != &m_) return fail("dense: a kept window belongs to another model");
-            if (!se->m_.o.kv_pool || se->drafter_ || se->block_) continue;
-            // A pooled session may keep its recurrent rows in shared scratch until settle.
-            if (Result r = se->settle(se->pend_pos_ + kept[i]); !r.ok()) return r;
-        }
-        return {};
-    }
-
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp
@@ -80,6 +69,7 @@ public:
     Result decode_window(const model::DecodeRequest& r) override;
 
     int batch_rows() const override { return m_.rows; }
+    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
 
 protected:
@@ -114,7 +104,8 @@ public:
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 
     void images_done() override { m_.vision_detach(); }
-    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override;
+    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
+                              const model::PrefillCallbacks&) override;
     bool prefill_embeddings_beside_supported() const override { return !m_.split && !m_.prompt_split; }
     Result prefill_embeddings_beside(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override;
     Result prefill_image_rows(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid, bool beside);
@@ -147,8 +138,8 @@ public:
     const SessionState& kv_state(size_t& i) const;
     Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
-    uint64_t kv_floor_bytes(int, int64_t positions) const override { return st_.pooled.pages_growth(positions); }
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     size_t cells_bytes(int64_t positions) const override;
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -180,6 +171,7 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
+    Result commit_rows(int n, int T);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
@@ -210,6 +202,7 @@ private:
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
+    int committed_ = -1;           // the last window's rows decode_kept committed (-1: none yet, settle does it)
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;

@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 namespace basalt::kernels {
 namespace {
 constexpr int S = 128;
@@ -64,8 +65,16 @@ __device__ void gdn_out_norm_token_stage(const In *__restrict__ z, const float *
             const float zv = ld1(z + base + col);
             const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
             if constexpr (Out == NormOut::Half) {
-                if (y16)
-                    y16[base + col] = __half_as_ushort(__float2half_rn(val));
+                if (y16) {
+                    float f = val;
+                    if constexpr (std::is_same_v<In, __nv_bfloat16>) {
+                        // The native projection consumes the BF16 norm row converted to finite FP16.
+                        // Keep the intermediate rounding and the old conversion's NaN handling.
+                        f = __bfloat162float(__float2bfloat16_rn(val));
+                        if (!isnan(f)) f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+                    }
+                    y16[base + col] = __half_as_ushort(__float2half_rn(f));
+                }
                 if (yn)
                     yn[base + col] = val;
             } else if constexpr (Keep) {

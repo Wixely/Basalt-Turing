@@ -1,20 +1,18 @@
 // src/kernels/cuda/gdn_window.cu - see include/basalt/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
-// norm), gdn_ab_multi (alpha/beta gates), gdn_step_norm_multi (the recurrence and the gated RMS norm). Q8_1 output
-// follows its activation packer; the reference path uses explicit approximate division.
+// norm), gdn_ab_multi (alpha/beta gates), gdn_step_norm_multi (the recurrence and the gated RMS norm).  The q8_1 of
+// the output is native_quantize_q8_1's (a fast-math file), its two divisions written as the instruction it uses.
 //
-// A cluster of four blocks per value head; block `rank` owns state columns [32 rank, 32 rank + 32), thread
+// A four-block cluster handles one or two value heads. For each head, block `rank` owns state columns [32 rank, 32 rank + 32), thread
 // (warp rg, lane c) the rows [32 rg, 32 rg + 32) of column 32 rank + c, as gdn_step_commit_kernel splits them.
 // Each column's sums are the reference's: four 32-row fmaf chains added in row-group order.  The head's RMS norm
-// adds the four warps' butterflies in rank order through distributed shared memory; rank 0 computes alpha, rank 1
-// beta, and the others read them the same way.  The state and every constant are loaded before the grid
-// dependency wait (the window never writes the state).
+// adds the four warps' butterflies in rank order through distributed shared memory. A warp computes a token's
+// alpha and beta and pushes both to all four ranks before the grid dependency wait.
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
-#include "basalt/kernels/shared_copy.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -33,20 +31,12 @@ namespace {
 constexpr int S = 128;   // state size
 constexpr int RG = 4;    // row groups
 constexpr int RPG = S / RG;
-#if BASALT_CUDA_CC == 75
-constexpr bool kWriteSplitState = true;
-constexpr bool kDirectWeights = true;
-#else
-constexpr bool kWriteSplitState = false;
-constexpr bool kDirectWeights = false;
-#endif
 
 struct Q81 {
     half2 ds;
     int8_t qs[32];
 };
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 750
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
     asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
@@ -59,7 +49,6 @@ __device__ __forceinline__ int8_t q8_1_quant_fm(const float xi, const float d, c
     const float q = roundf(div_approx_ftz(xi, d));
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
-#endif
 
 // conv1d over [hist(3) | x_0 .. x_t] of one channel (xv[t] = its raw projection of token t), then SiLU:
 // gdn_conv_l2_multi_kernel's expression
@@ -109,41 +98,36 @@ struct RecSmemCore {
     float g[M], b[M];
 };
 
-// NJ: uint4 of bf16 per lane in an alpha/beta row (its width / 256); M: rows (rec_rows)
-template<int NJ, int M = 8, bool SPLIT = false, bool DIRECT = false>
-struct RecSmem : RecSmemCore<M> {
-    static constexpr bool direct_weights = false;
+// The paired cluster uses this part twice, without staging the two heads' gate weights.
+template<int M>
+struct RecResultSmem : RecSmemCore<M> {
     float oc[M][32];
     float wsum[M][4];       // every rank's sum of squares per token, pushed by the ranks
+};
+
+// NJ: uint4 of bf16 per lane in an alpha/beta row (its width / 256). M: rows (rec_rows).
+template<int NJ, int M = 8, bool SPLIT = false>
+struct RecSmem : RecResultSmem<M> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
-template<int NJ, int M, bool DIRECT>
-struct RecSmem<NJ, M, true, DIRECT> : RecSmemCore<M> {
-    static constexpr bool direct_weights = DIRECT;
-    uint4 wab[2][DIRECT ? 1 : 32 * NJ];         // the head's alpha and beta rows
+template<int NJ, int M>
+struct RecSmem<NJ, M, true> : RecSmemCore<M> {
+    uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
-// Alpha and beta of head for token t: two warp sums over one read of the activations.
-// The accessor reads staged weights or their original device rows.
-template<int NJ, bool DIRECT = false, int NW = 32 * NJ>
-__device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)[2][NW], int t, int lane, float dt,
-                                        float sa, float& alpha, float& beta, int gh = 0) {
+// alpha and beta of `head` for token t: gdn_ab_multi_unrolled_kernel's two sums, one warp, side by side over one read
+// of the token's activations. The paired path reads weights directly and limits unrolling to bound register use.
+template<int NJ, bool Direct = false, class Weights>
+__device__ __forceinline__ void ab_pair(const DecRecArgs& a, const Weights& weights, int t, int lane, float dt,
+                                        float sa, float& alpha, float& beta) {
     const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
     float u = 0.0f, v = 0.0f;
-    constexpr int unroll = DIRECT ? 2 : NJ;
-#pragma unroll unroll
+#pragma unroll (Direct ? 4 : NJ)
     for (int q = 0; q < NJ; ++q) {
         const int j = lane + 32 * q;
         const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
-        uint4 w, z;
-        if constexpr (DIRECT) {
-            w = __ldg(reinterpret_cast<const uint4*>(a.w_alpha + (size_t)gh * a.n_embd) + j);
-            z = __ldg(reinterpret_cast<const uint4*>(a.w_beta + (size_t)gh * a.n_embd) + j);
-        } else {
-            w = w_sm[0][j];
-            z = w_sm[1][j];
-        }
+        const uint4 w = weights[0][j], z = weights[1][j];
         u = fmaf(__uint_as_float(w.x << 16), xa.x, u); u = fmaf(__uint_as_float(w.x & 0xffff0000u), xa.y, u);
         u = fmaf(__uint_as_float(w.y << 16), xa.z, u); u = fmaf(__uint_as_float(w.y & 0xffff0000u), xa.w, u);
         u = fmaf(__uint_as_float(w.z << 16), xb.x, u); u = fmaf(__uint_as_float(w.z & 0xffff0000u), xb.y, u);
@@ -196,17 +180,9 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
         sum += __shfl_xor_sync(0xffffffffu, sum, o, 32);
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    const float d = q8_1_finite(amax / 127.0f);
-#else
     const float d = q8_1_finite(div_approx_ftz(amax, 127.0f));
-#endif
     Q81* blk = reinterpret_cast<Q81*>(a.yq) + (size_t) t * (value_dim / 32) + head * (S / 32) + rank;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    blk->qs[lane] = q8_1_quant(yv, d, amax);
-#else
     blk->qs[lane] = q8_1_quant_fm(yv, d, amax);
-#endif
     if (lane == 0) blk->ds = q8_1_ds(d, sum);
 }
 
@@ -236,10 +212,11 @@ using DmRecClusterPtr = cg::cluster_group*;
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.
-template<int MAXT, int NJ, bool SPLIT, bool SUB = false, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
+template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool PAIR = false, bool TREE = false, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           DmRecClusterPtr cluster) {
-    const int rg = threadIdx.x / 32, lane = threadIdx.x % 32, tid = threadIdx.x;
+    const int tid = PAIR ? threadIdx.x % S : threadIdx.x;
+    const int rg = tid / 32, lane = tid % 32;
     stamp(a, 0);
     const int col = rank * 32 + lane;
     const HeadMap hm = head_map(a, head);
@@ -261,14 +238,14 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     for (int j = 0; j < 4; ++j) { wq[j] = a.conv_w[cq * 4 + j]; wk[j] = a.conv_w[ck * 4 + j]; wv[j] = a.conv_w[cv * 4 + j]; }
 #pragma unroll
     for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
-    if constexpr (!Smem::direct_weights) {
+    if constexpr (!PAIR) {
         for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
             const int r = i / (32 * NJ), k = i % (32 * NJ);
             const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
-            shared_copy::load<16>(&sm.wab[r][k], src);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
+                         "l"(src) : "memory");
         }
-        shared_copy::commit();
-
+        asm volatile("cp.async.commit_group;" ::: "memory");
     }
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
@@ -277,17 +254,14 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // predecessor passed its own wait on the hc read), so they are computed while the projections still run
     {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
-        if constexpr (!Smem::direct_weights) {
-            shared_copy::wait_all();
+        if constexpr (!PAIR) {
+            asm volatile("cp.async.wait_all;" ::: "memory");
             rec_sync<SUB>();
         }
         if constexpr (SPLIT) {   // a token per warp
             for (int t = rg; t < T; t += RG) {
                 float al, be;
-                if constexpr (Smem::direct_weights)
-                    ab_pair<NJ, true>(a, sm.wab, t, lane, dt, sa, al, be, gh);
-                else
-                    ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
+                ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
                 if (lane == 0) { sm.g[t] = al; sm.b[t] = be; }
             }
 #if !DM_REC_NO_CLUSTERS
@@ -296,7 +270,14 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
             for (int t = rank * RG + rg; t < T; t += 4 * RG) {
                 float al, be;
-                ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
+                if constexpr (PAIR) {
+                    const uint4* const rows[2] = {
+                        reinterpret_cast<const uint4*>(a.w_alpha + (size_t) gh * a.n_embd),
+                        reinterpret_cast<const uint4*>(a.w_beta + (size_t) gh * a.n_embd)};
+                    ab_pair<NJ, true>(a, rows, t, lane, dt, sa, al, be);
+                } else {
+                    ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
+                }
                 if (lane < 4) {
                     *cluster->map_shared_rank(&sm.g[t], lane) = al;
                     *cluster->map_shared_rank(&sm.b[t], lane) = be;
@@ -320,7 +301,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         xq[t] = t < T ? a.qkv[(size_t) t * CL + lcq] : 0.0f;
         xk[t] = t < T ? a.qkv[(size_t) t * CL + lck] : 0.0f;
         xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
-        if constexpr (!SPLIT) zz[t] = t < T && rg == 0 ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
+        if constexpr (!SPLIT && !PAIR) zz[t] = t < T && rg == 0 ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
     }
     stamp(a, 3);
     if (a.qkv_out != nullptr) {   // the raw channels at the full layout, for the commit
@@ -335,7 +316,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 
     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
     float yq[MAXT], yk[MAXT];
-    const bool is_tree = a.tree_parent != nullptr;
+    const bool is_tree = PAIR ? TREE : a.tree_parent != nullptr;
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) break;
@@ -472,7 +453,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
         }
     }
-    if constexpr (!SPLIT || kWriteSplitState) {
+    if constexpr (!SPLIT) {
         if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
             float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -495,8 +476,6 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
             }
         }
-    }
-    if constexpr (!SPLIT) {
 #if !DM_REC_NO_CLUSTERS
         // every rank's sums of squares, pushed into every rank's shared memory (every rank has started: the gates' barrier)
         // before one cluster barrier
@@ -517,7 +496,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             for (int t = 0; t < MAXT; ++t) {
                 if (t >= T) break;
                 const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
-                norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, zz[t]);
+                // Defer the paired z load to keep the state in registers.
+                const float z = PAIR ? a.z[(size_t) t * value_dim + head * S + col] : zz[t];
+                norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, z);
             }
         }
         stamp(a, 8);
@@ -527,6 +508,16 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 }
 
 #if !DM_REC_NO_CLUSTERS
+// Two independent 128-thread heads share the same four-block cluster. Both halves
+// run the same token count and take the same barriers. Read gate weights directly
+// to leave the two heads' state within one block's static shared-memory budget.
+template<int MAXT, int NJ, bool TREE>
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const DecRecArgs a, int T) {
+    __shared__ RecResultSmem<rec_rows(MAXT)> sm[2];
+    cg::cluster_group cl = cg::this_cluster();
+    const int slot = threadIdx.x / S;
+    rec_block<MAXT, NJ, false, false, true, TREE>(a, T, 2 * (blockIdx.x / 4) + slot, blockIdx.x % 4, sm[slot], &cl);
+}
 template<int MAXT, int NJ>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
@@ -542,19 +533,11 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
-#if BASALT_CUDA_CC == 75
-#define REC_SPLIT_BOUNDS __launch_bounds__(S, (MAXT <= 2) ? 4 : 1)
-#else
-#define REC_SPLIT_BOUNDS __launch_bounds__(S)
-#endif
-
 template<int MAXT, int NJ>
-__global__ void REC_SPLIT_BOUNDS rec_split_kernel(const DecRecArgs a, int T) {
-    __shared__ RecSmem<NJ, rec_rows(MAXT), true, kDirectWeights && (MAXT <= 2)> sm;
+__global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+    __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
-
-#undef REC_SPLIT_BOUNDS
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
@@ -594,28 +577,14 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
-#endif
-
-#if BASALT_CUDA_CC == 75
-template<int MAXT, int NJ>
-__global__ void __launch_bounds__(S) rec_seg_plain_kernel(const DecRecArgs a0, const SegRow* rows,
-                                                         size_t state_off, const SegDst* dst,
-                                                         size_t off_c, size_t off_hv) {
-    const SegRow r = rows[blockIdx.y];
-    if (r.j != 0) return;
-    __shared__ RecSmem<NJ, rec_rows(MAXT), true, kDirectWeights && (MAXT <= 2)> sm;
-    rec_block<MAXT, NJ, true>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n,
-                             blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
-}
-#endif
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    shared_copy::load<4>(dst, src);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
 __device__ __forceinline__ void cp_async_wait() {
-    shared_copy::commit();
-    shared_copy::wait_all();
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
 // dec_gdn_rec_seg_split's first kernel: every segment's conv1d + SiLU, once per channel, with the q/k L2 norm and
@@ -860,11 +829,13 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
+#endif  // !DM_REC_NO_CLUSTERS
+
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
-__device__ __forceinline__ void rec_norm_stage(const DecRecArgs& a, int T, int block, int thread) {
+__global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights
     pdl_wait();
-    const int w = block * 4 + thread / 32, lane = thread % 32;
+    const int w = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     const int nvl = a.nk > 0 ? a.nk * (a.h_v / a.h_k) : a.h_v;
     if (w >= T * nvl) return;
     const int t = w / nvl, head = w % nvl;
@@ -879,19 +850,6 @@ __device__ __forceinline__ void rec_norm_stage(const DecRecArgs& a, int T, int b
     for (int r = 0; r < 4; ++r)
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
-__global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
-    rec_norm_stage(a, T, blockIdx.x, threadIdx.x);
-}
-#if BASALT_CUDA_CC == 75
-__global__ void __launch_bounds__(128) rec_seg_norm_kernel(const DecRecArgs a, const SegRow* rows,
-                                                         size_t state_off, const SegDst* dst,
-                                                         size_t off_c, size_t off_hv) {
-    const SegRow r = rows[blockIdx.y];
-    if (r.j != 0) return;
-    rec_norm_stage(seg_args(a, r, state_off, dst, off_c, off_hv), r.n,
-                    blockIdx.x, threadIdx.x);
-}
-#endif
 
 }  // namespace
 
@@ -905,7 +863,136 @@ static int mapped_heads(const DecRecArgs& a) {
 
 bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
 
-#include "gdn_window_launch.cuh"
+// the kernel for a block width: NJ = n_embd / 256
+template<template<int, int> class K, int NJ, class L>
+static void by_rows(int max_t, L launch) {
+    if (max_t <= 2) launch(K<2, NJ>::f); else if (max_t <= 4) launch(K<4, NJ>::f); else if (max_t <= 8) launch(K<8, NJ>::f);
+    else launch(K<16, NJ>::f);
+}
+template<template<int, int> class K, class L>
+static void by_width(int n_embd, int max_t, L launch) {
+    if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
+    else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
+    else by_rows<K, 10>(max_t, launch);
+}
+template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
+template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
+template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+
+// At two resident blocks per SM, pairing fits the 48 heads in one wave on
+// 48..95 SMs. Above that the ordinary grid already fits. Preserve the
+// one-head block numbering for callers collecting per-block timestamps.
+static bool pair_heads() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int previous = -1, sms = 0;
+    if (dev != previous) {
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return false;
+        previous = dev;
+    }
+    return sms >= 48 && sms < 96;
+}
+
+void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
+    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+        mapped_heads(a) < 1) {
+        basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (n_tok > 16 && a.n_embd == 5120) {
+        constexpr size_t smem = sizeof(RecSmem<20, 32>);
+        static bool attr_set = false;
+        if (!attr_set) {
+            cudaFuncSetAttribute(rec_tree32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            attr_set = true;
+        }
+        launch_pdl(rec_tree32_kernel<20>, grid, block, smem, s, a, n_tok);
+    } else if (a.n_embd == 5120 && n_tok <= 16 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
+        const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
+        if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
+        else by_rows<PairK, 20>(n_tok, launch);
+    } else {
+        by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
+                     const SegDst* dst, size_t off_c, size_t off_hv) {
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
+        a.h_v % a.h_k != 0 || a.nk != 0) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
+    const cudaStream_t s = (cudaStream_t) stream;
+    by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
+    if (n_tok < 1 || n_tok > kDecBatchRows || !gates || !dec_gdn_rec_supported(a.n_embd) || a.h_v < 1) {
+        basalt::log::error("basalt", "dec_gdn_gates: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, grid, dim3(128), 0, s, a, n_tok, gates);
+    else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
+    else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
+        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const auto launch = [&](auto conv, auto rec) {
+        launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv,
+                   gates, n_tok);
+        launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
+                   n_tok);
+    };
+    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
+    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
+    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
+    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    dec_gdn_rec_norm(a, n_tok, stream);
+}
+
+void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
+    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
+        mapped_heads(a) < 1) {
+        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
+    const cudaStream_t s = (cudaStream_t) stream;
+    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
+    const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);
+    launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
+}
 
 #endif
 }  // namespace basalt::kernels

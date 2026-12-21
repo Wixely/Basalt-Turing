@@ -10,8 +10,7 @@
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
 // Resident: prints "VIDEO on|off ..." (whether it reads video, video.hpp) and "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path> [max_tokens=N]
-//                                    ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
 //   ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]
 //                                    ->  "OK <groups> <nx> <ny> <ms> <time,time,...>"  or  "ERR <message>"
 //   QUIT
@@ -20,8 +19,8 @@
 // its reply gives each group's time in seconds.
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
-#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +28,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -46,35 +46,64 @@ namespace {
 
 using namespace basalt::vision;
 
-// "ENC <image> <out>": paths may contain spaces, so the image path ends at the last " " before the output path;
-// the server always writes paths without spaces, but a user calling the tool by hand might not
+// One ENC path: quoted with the server's \\ and \" escapes, or an unquoted run up to the next space.
+bool take_enc_path(std::string_view& rest, std::string& path) {
+    path.clear();
+    if (!rest.empty() && rest.front() == '"') {
+        rest.remove_prefix(1);
+        while (!rest.empty()) {
+            const char c = rest.front();
+            rest.remove_prefix(1);
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (rest.empty()) return false;
+                path.push_back(rest.front());
+                rest.remove_prefix(1);
+            } else {
+                path.push_back(c);
+            }
+        }
+        return false;
+    }
+    const size_t sp = rest.find(' ');
+    path.assign(rest.substr(0, sp));
+    rest.remove_prefix(sp == std::string_view::npos ? rest.size() : sp);
+    return !path.empty();
+}
+
+// "ENC <image> <out>": each path may be quoted (the server quotes one that contains a space, with \\ and \" escapes);
+// an unquoted image path ends at the last space before the output path, for a hand-written line.
 bool parse_enc(const std::string& line, std::string& img, std::string& out, int& max_tokens) {
     if (line.rfind("ENC ", 0) != 0) return false;
-    std::string rest = line.substr(4);
+    std::string_view rest(line);
+    rest.remove_prefix(4);
     max_tokens = 0;
-    const size_t tail = rest.rfind(' ');
-    if (tail != std::string::npos && rest.compare(tail + 1, 11, "max_tokens=") == 0) {
-        const std::string value = rest.substr(tail + 12);
-        if (value.empty() || !std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; }))
-            return false;
-        char* end = nullptr;
-        errno = 0;
-        const long parsed = std::strtol(value.c_str(), &end, 10);
-        if (!end || *end || errno == ERANGE || parsed <= 0 || parsed > INT_MAX) return false;
-        max_tokens = (int) parsed;
-        rest.resize(tail);
+    const auto tail = rest.rfind(" max_tokens=");
+    if (tail != std::string_view::npos && rest.find('"', tail) == std::string_view::npos) {
+        const auto value = rest.substr(tail + 12);
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, max_tokens);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || max_tokens <= 0) return false;
+        rest = rest.substr(0, tail);
     }
-    const size_t sp = rest.rfind(' ');
-    if (sp == std::string::npos || sp == 0) return false;
-    img = rest.substr(0, sp);
-    out = rest.substr(sp + 1);
-    return !img.empty() && !out.empty();
+    if (rest.find('"') == std::string_view::npos) {
+        const size_t sp = rest.rfind(' ');
+        if (sp == std::string_view::npos || sp == 0) return false;
+        img.assign(rest.substr(0, sp));
+        out.assign(rest.substr(sp + 1));
+        return !img.empty() && !out.empty();
+    }
+    if (!take_enc_path(rest, img)) return false;
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    if (!take_enc_path(rest, out)) return false;
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    return rest.empty() && !img.empty() && !out.empty();
 }
 
 const char* const kUsage =
     "usage: basalt-vision --model <model.basalt> [--gpu] [--threads N] [--max-tokens N]\n"
     "  reads the projector in place from the model file's vision/mmproj section;\n"
-    "  reads \"ENC <image> <output> [max_tokens=N]\" lines on stdin and writes each image's embeddings to <output>,\n"
+    "  reads \"ENC <image> <output>\" lines on stdin and writes each image's embeddings to <output>,\n"
     "  and \"ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]\" lines, one record per group;\n"
     "  --gpu runs the encoder on the GPU, else on the CPU\n";
 
@@ -118,7 +147,7 @@ int main(int argc, char** argv) {
     std::string err;
     Mmproj mp;
     basalt::core::ModelFile file;
-    if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
+    if (!file.open(model, err, true) || file.range("vision/mmproj").empty()) {
         if (err.empty()) err = model + " has no vision/mmproj section";
         std::printf("ERR cannot load the vision encoder: %s\n", err.c_str());
         std::fflush(stdout);

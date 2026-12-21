@@ -25,7 +25,7 @@ set_tests_properties(turing_f8_head_parity PROPERTIES SKIP_RETURN_CODE 77 LABELS
 add_test(NAME turing_nvfp4_swiglu_parity COMMAND turing_window_parity --nv4-fused)
 set_tests_properties(turing_nvfp4_swiglu_parity PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 180)
 add_executable(turing_gdn_parity gdn_parity.cu
-  ${SANDSTONE_ROOT}/src/kernels/cuda/gdn_window.cu
+  ${SANDSTONE_ROOT}/src/kernels/cuda/turing/gdn_window.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/gdn_commit.cu)
 target_include_directories(turing_gdn_parity PRIVATE ${SANDSTONE_ROOT}/include)
 target_compile_definitions(turing_gdn_parity PRIVATE BASALT_CUDA_CC=75)
@@ -41,7 +41,7 @@ add_test(NAME turing_attention_int8_parity COMMAND turing_attention_parity --int
 set_tests_properties(turing_attention_int8_parity PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 180)
 add_test(NAME turing_attention_reject_incomplete_int8 COMMAND turing_attention_parity --reject-incomplete-int8)
 set_tests_properties(turing_attention_reject_incomplete_int8 PROPERTIES SKIP_RETURN_CODE 77 WILL_FAIL TRUE LABELS gpu TIMEOUT 30)
-add_executable(turing_prepare_parity ../gqa_attn_parity.cpp
+add_executable(turing_prepare_parity ../gqa_attn_parity.cpp ../gqa_attn_parity_window.cpp
   ${SANDSTONE_ROOT}/src/kernels/cuda/dense_ops.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/turing/dense_projections.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/gqa_attn.cu)
@@ -144,6 +144,7 @@ foreach(_type q2_0 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k iq1_s iq1_m
 endforeach()
 set_property(SOURCE ${_mmq_sources} APPEND PROPERTY COMPILE_OPTIONS "--use_fast_math")
 add_library(turing_mmq STATIC ${_mmq_sources}
+  ${SANDSTONE_ROOT}/src/prefill/moe_mxfp8.cu
   ${SANDSTONE_ROOT}/src/prefill/mmq/quantize_swiglu.cu
   ${SANDSTONE_ROOT}/src/core/device.cu)
 target_include_directories(turing_mmq PUBLIC ${SANDSTONE_ROOT}/include)

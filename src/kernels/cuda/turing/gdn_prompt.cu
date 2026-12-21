@@ -165,8 +165,8 @@ void gdn_recurrence(float *state, float *history, const float *qkv, const float 
 void gdn_recurrence_bf16(float *state, float *history, const uint16_t *qkv, const float *weights, const float *gate,
                          const float *beta, const uint16_t *z, const float *gamma, float eps, void *work, void *raw,
                          int64_t T, void *stream, GdnGate act, uint8_t *y8, float *y8_scale, uint16_t *yn16,
-                         float *rowmax, int v_heads, int8_t *yq, float *yq_scale) {
-    run(state, history, qkv, weights, gate, beta, z, gamma, eps, work, raw, nullptr, T, stream, act, nullptr, y8,
+                         float *rowmax, int v_heads, int8_t *yq, float *yq_scale, uint16_t *yh) {
+    run(state, history, qkv, weights, gate, beta, z, gamma, eps, work, raw, yh, T, stream, act, nullptr, y8,
         y8_scale, yn16, rowmax, v_heads, yq, yq_scale);
 }
 } // namespace basalt::kernels

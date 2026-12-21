@@ -21,9 +21,6 @@ constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
 constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
 constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
-// the deepest context (cells, the tile's last query's) a tile walks its union at: deeper unions are wide enough that
-// split-D is cheaper per tile, and a call with few union tiles leaves the card idle behind their serial walks
-constexpr int UDEPTH = 32768;
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
@@ -87,8 +84,12 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     ::basalt::kernels::shared_copy::load<4>(dst, src);
 }
+__device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
+    ::basalt::kernels::shared_copy::load_zero<8>(dst, src, valid);
+}
 __device__ __forceinline__ void cp_commit() { ::basalt::kernels::shared_copy::commit(); }
 __device__ __forceinline__ void cp_wait0() { ::basalt::kernels::shared_copy::wait<0>(); }
+__device__ __forceinline__ void cp_wait1() { ::basalt::kernels::shared_copy::wait<1>(); }
 __device__ __forceinline__ void ldsm_x2(unsigned& a, unsigned& b, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
 }
@@ -117,6 +118,13 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 // two BF16 values in a word (low half first) as floats
 __device__ __forceinline__ float bf_lo(unsigned w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float bf_hi(unsigned w) { return __uint_as_float(w & 0xffff0000u); }
+
+constexpr int UNV4_ROWB = 144;   // 8 x 18-byte block_q4_0 = 9 x 16-byte pieces
+
+__device__ __forceinline__ int u_q_position(int d) {
+    const int local = d & 15;
+    return (d & ~15) + (((local & 2) != 0 ? 8 : 0) + 2 * (local >> 2) + (local & 1));
+}
 
 }  // namespace
 }  // namespace basalt::kernels

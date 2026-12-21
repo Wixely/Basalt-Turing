@@ -9,11 +9,12 @@ if(BUILD_TESTING)
 endif()
 
 get_target_property(_turing_kernels kernels SOURCES)
-list(REMOVE_ITEM _turing_kernels src/kernels/cuda/gdn_prompt.cu)
+list(REMOVE_ITEM _turing_kernels src/kernels/cuda/gdn_prompt.cu src/kernels/cuda/gdn_window.cu)
 if(TARGET dense)
   list(REMOVE_ITEM _turing_kernels src/kernels/cuda/native_mmvq.cu src/kernels/cuda/q80_screen.cu)
 endif()
-list(APPEND _turing_kernels src/kernels/cuda/turing/gdn_prompt.cu
+list(APPEND _turing_kernels src/kernels/cuda/turing/gdn_prompt.cu src/kernels/cuda/gdn_gates.cu
+  src/kernels/cuda/turing/gdn_window.cu
   src/kernels/cuda/turing/dense_projections.cu)
 set_property(TARGET kernels PROPERTY SOURCES "${_turing_kernels}")
 if(TARGET dense)
@@ -31,6 +32,9 @@ if(TARGET dense)
   add_executable(turing_native_session EXCLUDE_FROM_ALL tests/kernels/turing/native_session.cpp)
   target_link_libraries(turing_native_session PRIVATE dense models serve_shared ${_gpu_runtime_target})
 elseif(TARGET model_qwen4exp_kernels)
+  add_executable(turing_i8row_parity EXCLUDE_FROM_ALL tests/kernels/turing/i8row.cpp)
+  target_include_directories(turing_i8row_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(turing_i8row_parity PRIVATE kernels ${_gpu_runtime_target})
   add_executable(turing_qwen4_hc EXCLUDE_FROM_ALL tests/kernels/turing/qwen4_hc.cpp)
   target_include_directories(turing_qwen4_hc PRIVATE ${_gpu_include_directories})
   target_link_libraries(turing_qwen4_hc PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -41,6 +45,7 @@ target_link_libraries(turing_vision_primitives PRIVATE vision_cuda)
 
 set_property(TARGET window_gemm PROPERTY SOURCES src/kernels/cuda/turing/window_gemm.cu
   src/kernels/cuda/turing/nvfp4_blocks.cu src/kernels/cuda/turing/norm_q8.cu)
+set_property(TARGET prefill_mxfp8 PROPERTY SOURCES src/prefill/moe_mxfp8.cu)
 set_property(TARGET prefill_fp4 PROPERTY SOURCES src/kernels/cuda/turing/fp4_dense.cu src/prefill/fp4_quantize.cu)
 set_property(TARGET prefill_fp8 PROPERTY SOURCES src/kernels/cuda/turing/fp8_gemm.cu src/prefill/fp8_quantize.cu)
 if(TARGET dense)
