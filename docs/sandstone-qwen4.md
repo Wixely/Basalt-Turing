@@ -45,6 +45,39 @@ covered arithmetic, extraction, structured output, code, summarization
 and short-form writing. This test covers greedy text at a 4,096-token
 context.
 
+### Direct reads during drafting, 2026-12-21
+
+With `--ple-io direct`, the engine starts reading the anchor token's
+n-gram rows while DFlash2 finishes its draft. The verifier checks the row
+keys before it uses the data. This change leaves `--ple-io ram` alone.
+
+We compared Sandstone `9ff408847` (A) with the same revision plus
+[Basalt `61a5d094a`](https://github.com/jesdga95/basalt/commit/61a5d094a0a8ca37a654e5d84d253746058430b8)
+(B, source tree `7557ed7cb`). Both builds used Linux x86-64, CUDA 13.0.88
+and one Quadro RTX 8000 at 250 W. All 10,240 experts stayed on the GPU.
+Each run started a fresh engine with the same NVFP4 pack.
+
+```sh
+bin/basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --fixtures data/bench \
+  -t conv --seed 42 -o json -- --max-context 4096 --kv fp16 --max-running 1 \
+  --prompt-cache 0 --ple-io direct --short-read 0 --prefill 256 \
+  --drafter dflash2 --spec 4 --expert-cache 10240 \
+  --expert-profile data/profiles/qwen4exp-40x256.prof
+```
+
+| Decode metric | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Tokens/s | 101.844 | 102.797 | 103.035 | 102.343 |
+| ms/window | 25.8104 | 25.5711 | 25.5121 | 25.6847 |
+| Passes/s | 38.7440 | 39.1066 | 39.1970 | 38.9337 |
+
+Mean decode throughput rose 0.81% on this fixture. All four runs generated
+1,083 tokens in 412 windows and accepted 671 of 1,079 drafts. Startup took
+63 seconds on A1 and 19–20 seconds thereafter, likely due to file caching.
+The table excludes startup. A separate greedy check matched all 573 output
+tokens across the ten prompts above. Total request time fell from 6.75 to
+6.69 seconds, though the arithmetic prompt took 12 ms longer.
+
 ## Short comparison on 2026-12-13
 
 One Quadro RTX 8000, 48 GB, 250 W, Linux x86-64. Both runs used a 4,096-token context, FP16 K/V, one active request, greedy sampling, seed 42, no prompt reuse and no drafting. Each prompt used Qwen4's empty thinking block `<think></think>` with no intervening whitespace. We sent the same token IDs to both engines.
