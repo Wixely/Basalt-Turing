@@ -16,15 +16,16 @@ void norm_pack(const uint16_t* x, const float* weights, float eps, int64_t K, in
 /// Products take a separate 16-byte aligned scratch buffer of tokens * K / 32 * 36 bytes.
 /// The input stays in Q8_1 format for other consumers.
 /// NVFP4 blocks times Q8_1 activation rows, with FP32 output. K is a multiple of 64.
-void product(const void* weights, const void* activations, float* output, int K, int rows, int tokens, void* scratch, void* stream);
+void product(const void* weights, const void* activations, float* output, int K, int rows, int tokens, void* scratch, void* stream, int base = -1);
 
 /// Applies the device tensor scale, or adds the scaled product into a BF16 residual.
 /// A null scale means one. With a residual, output is unused.
 void scaled(const void* weights, const void* activations, float* output, uint16_t* residual, const float* scale, int K,
-            int rows, int tokens, void* scratch, void* stream);
+            int rows, int tokens, void* scratch, void* stream, int base = -1);
 
 /// Two matrices of the same shape, followed by their scaled SwiGLU product.
 void swiglu(const void* gate, const void* up, const void* activations, float* output, const float* gate_scale,
-            const float* up_scale, int K, int rows, int tokens, void* scratch, void* stream);
+            const float* up_scale, int K, int rows, int tokens, void* scratch, void* stream,
+            int gate_base = -1, int up_base = -1);
 
 } // namespace basalt::kernels::nvfp4b

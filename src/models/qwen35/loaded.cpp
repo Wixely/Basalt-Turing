@@ -172,6 +172,7 @@ model::Result Loaded::plan(const model::LoadRequest& req, core::LoadPlan& reads,
 }
 
 model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    packed_.clear();
     if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
     if (stage_.device >= 0) {
         std::string err;
@@ -218,6 +219,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
     moe_ = is_moe(gg);
+#if defined(SANDSTONE_TURING_PACK_SCALES)
+    pack_scales_ = !moe_ && req.gpus.cards.size() == 1;
+#endif
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
@@ -730,8 +734,23 @@ const TensorInfo* Loaded::need(const GgufFile& gg, const std::string& name, int 
 // One allocation on the current device for the tensors the load places there (on_card's), carved by take().
 bool Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
     uint64_t bytes = 0;
-    for (const TensorInfo& t : gg.tensors())
-        if (on_card(t.name, o, lo, hi)) bytes += weight_bytes(t);
+    for (const TensorInfo& t : gg.tensors()) {
+        if (!on_card(t.name, o, lo, hi)) continue;
+        if (pack_scales_ && t.type == kTypeNvfp4Planes && t.name.starts_with("blk.") &&
+            t.name.ends_with(".weight") && t.shape.size() == 2 && t.shape[0] <= INT_MAX && t.shape[1] <= INT_MAX &&
+            gg.data_start() <= gg.file_size() && t.offset <= gg.file_size() - gg.data_start() &&
+            tensor_payload_bytes(t) <= gg.file_size() - gg.data_start() - t.offset &&
+            kernels::nvfp4p::fits(t.shape[1], t.shape[0])) {
+            const size_t codes = t.elements() / 2;
+            auto scales = kernels::nvfp4p::compact(gg.tensor_data(t) + codes, t.shape[1], t.shape[0]);
+            if (scales.base >= 0) {
+                bytes += (codes + scales.bytes.size() + 255) & ~uint64_t(255);
+                packed_.emplace(t.name, std::move(scales));
+                continue;
+            }
+        }
+        bytes += weight_bytes(t);
+    }
     int dev = 0;
     cudaGetDevice(&dev);
     Block& b = blocks_[dev];
@@ -820,7 +839,27 @@ bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, i
     l.type = type;
     l.rows = rows;
     l.cols = cols;
-    l.w = upload(gg, *t, err);
+    if (auto pos = packed_.find(t->name); pos != packed_.end()) {
+        const auto& scales = pos->second;
+        const size_t codes = t->elements() / 2, bytes = codes + scales.bytes.size();
+        auto* dst = static_cast<uint8_t*>(take(bytes, t->name, err));
+        if (!dst) return false;
+        core::LoadItem item;
+        item.file = plan_file_;
+        item.off = gg.data_start() + t->offset;
+        item.bytes = codes;
+        item.dev = dst;
+        cudaGetDevice(&item.device);
+        queue_to_->add(item);
+        item.from = scales.bytes.data();
+        item.off = 0;
+        item.bytes = scales.bytes.size();
+        item.dev = dst + codes;
+        queue_to_->add(item);
+        dev_bytes_ += bytes;
+        l.w = dst;
+        l.nvfp4_base = scales.base;
+    } else l.w = upload(gg, *t, err);
     if (!l.w) return false;
     if (type == kTypeNvfp4Planes || type == kTypeF8) {
         auto sc = tensors_.find(base + ".scale");

@@ -1,3 +1,4 @@
+#include "compact.cuh"
 #include "basalt/kernels/nvfp4_blocks.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -13,12 +14,6 @@ namespace basalt::kernels::nvfp4b {
 namespace {
 using WBlock = block_nvfp4;
 using XBlock = block_q8_1;
-
-__device__ __forceinline__ uint32_t decode(uint32_t q) {
-    const uint32_t v = __byte_perm(0x03020100u, 0x0c080604u, q & 0x7777u);
-    const uint32_t m = __byte_perm(0x0000ff00u, 0u, (q >> 3) & 0x1111u);
-    return __vsub4(v ^ m, m);
-}
 
 __device__ __forceinline__ float scale(uint32_t x) {
     const uint32_t v = x & 127u, e = v >> 3, m = v & 7;
@@ -36,9 +31,9 @@ __device__ __forceinline__ DecodedWeight decode_weight(const WBlock& b, int sb) 
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const uint32_t q = reinterpret_cast<const uint32_t*>(b.qs)[2 * sb + i];
-        const uint32_t v0 = decode(q), v1 = decode(q >> 16);
-        r.q[2 * i] = (int)__byte_perm(v0, v1, 0x6420);
-        r.q[2 * i + 1] = (int)__byte_perm(v0, v1, 0x7531);
+        const int2 v = decode_eight(q);
+        r.q[2 * i] = (int)__byte_perm(v.x, v.y, 0x6420);
+        r.q[2 * i + 1] = (int)__byte_perm(v.x, v.y, 0x7531);
     }
     return r;
 }
@@ -80,20 +75,43 @@ __device__ __forceinline__ float split_dot(const DecodedWeight& w, const XBlock*
     return __low2float(scales[block]) * w.scale * (float)dot;
 }
 
-template <int EPI, int Rows, int Outputs>
-__device__ void product_stage(const WBlock* __restrict__ w, const XBlock* __restrict__ x, float* y,
+struct Blocks {
+    const WBlock* data;
+    __device__ DecodedWeight get(size_t block, int sb) const {
+        return decode_weight(data[block], sb);
+    }
+};
+
+struct Compact {
+    const uint2* codes;
+    const uint8_t* scales;
+    int base;
+    __device__ DecodedWeight get(size_t block, int sb) const {
+        const size_t group = block * 4 + sb;
+        const uint2 q = codes[group];
+        const int2 lo = decode_eight(q.x), hi = decode_eight(q.y);
+        return {{lo.x, hi.x, lo.y, hi.y}, scale(compact_scale(scales, group, base))};
+    }
+};
+
+Compact compact(const void* w, int K, int O, int base) {
+    return {static_cast<const uint2*>(w), static_cast<const uint8_t*>(w) + size_t(K) * O / 2, base};
+}
+
+template <int EPI, int Rows, int Outputs, class Matrix>
+__device__ void product_stage(Matrix w, const XBlock* __restrict__ x, float* y,
                               uint16_t* residual, const float* tensor_scale, int K, int O,
                               int row, int lane, int token, float* parts, int warp) {
     const bool valid = row < O;
-    const WBlock* __restrict__ wr = w + (size_t)(valid ? row : 0) * (K / 64);
     float sum[Rows * Outputs] = {};
     const int sb = lane & 3;
-#pragma unroll 1
+    constexpr int unroll = Rows == 4 ? 4 : 1;
+#pragma unroll unroll
     for (int kb = lane >> 2; valid && kb < K / 64; kb += 32) {
         // Adjacent outputs use the same Q8 rows. Keep their reduction chains independent.
 #pragma unroll
         for (int j = 0; j < Outputs; ++j) {
-            const auto weight = decode_weight(wr[j * (K / 64) + kb], sb);
+            const auto weight = w.get(size_t(row + j) * (K / 64) + kb, sb);
 #pragma unroll
             for (int t = 0; t < Rows; ++t) {
                 if constexpr (Rows >= 2) {
@@ -128,26 +146,25 @@ __device__ void product_stage(const WBlock* __restrict__ w, const XBlock* __rest
         else y[at] = v;
     }
 }
-template <int EPI, int Rows, int Outputs = 1>
-__global__ void product_kernel(const WBlock* w, const XBlock* x, float* y, uint16_t* residual,
+template <int EPI, int Rows, int Outputs = 1, class Matrix>
+__global__ void product_kernel(Matrix w, const XBlock* x, float* y, uint16_t* residual,
                                const float* tensor_scale, int K, int O) {
     __shared__ float parts[4 * Rows * Outputs];
     product_stage<EPI, Rows, Outputs>(w, x, y, residual, tensor_scale, K, O, blockIdx.x * Outputs,
                              threadIdx.x + threadIdx.y * 32, blockIdx.y * Rows, parts, threadIdx.y);
 }
-template <int Rows>
-__device__ void swiglu_stage(const WBlock* __restrict__ gate, const WBlock* __restrict__ up,
+template <int Rows, class Matrix>
+__device__ void swiglu_stage(Matrix gate, Matrix up,
                              const XBlock* __restrict__ x, float* y, const float* sg, const float* su,
                              int K, int O, int row, int lane, int token, float* parts, int warp) {
     const bool valid = row < O;
-    const WBlock* __restrict__ gr = gate + (size_t)(valid ? row : 0) * (K / 64);
-    const WBlock* __restrict__ ur = up + (size_t)(valid ? row : 0) * (K / 64);
     float g[Rows] = {}, u[Rows] = {};
     const int sb = lane & 3;
     constexpr int unroll = Rows == 4 ? 3 : 1;
 #pragma unroll unroll
     for (int kb = lane >> 2; valid && kb < K / 64; kb += 32) {
-        const auto gw = decode_weight(gr[kb], sb), uw = decode_weight(ur[kb], sb);
+        const size_t block = size_t(row) * (K / 64) + kb;
+        const auto gw = gate.get(block, sb), uw = up.get(block, sb);
 #pragma unroll
         for (int t = 0; t < Rows; ++t) {
             if constexpr (Rows >= 3) {
@@ -184,48 +201,66 @@ __device__ void swiglu_stage(const WBlock* __restrict__ gate, const WBlock* __re
         y[(size_t)(token + t) * O + row] = gv / (1.0f + expf(-gv)) * uv;
     }
 }
-template <int Rows>
-__global__ void swiglu_product_kernel(const WBlock* gate, const WBlock* up, const XBlock* x,
+template <int Rows, class Matrix>
+__global__ void swiglu_product_kernel(Matrix gate, Matrix up, const XBlock* x,
                                       float* y, const float* sg, const float* su, int K, int O) {
     __shared__ float parts[8 * Rows];
     swiglu_stage<Rows>(gate, up, x, y, sg, su, K, O, blockIdx.x,
                        threadIdx.x + threadIdx.y * 32, blockIdx.y * Rows, parts, threadIdx.y);
 }
-template <int EPI>
-void launch_product(const void* w, const void* x, float* y, uint16_t* residual, const float* scale,
+template <int EPI, class Matrix>
+void launch(Matrix w, const void* x, float* y, uint16_t* residual, const float* scale,
                      int K, int O, int T, void* scratch, void* stream) {
     if (T >= 2 && T <= 4) x = split_rows(x, scratch, K, T, stream);
     if (T == 4 && O % 2 == 0) product_kernel<EPI, 4, 2><<<dim3(O / 2), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)w, (const XBlock*)x, y, residual, scale, K, O);
+        w, (const XBlock*)x, y, residual, scale, K, O);
     else if (T == 3 && O % 2 == 0) product_kernel<EPI, 3, 2><<<dim3(O / 2), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)w, (const XBlock*)x, y, residual, scale, K, O);
+        w, (const XBlock*)x, y, residual, scale, K, O);
     else if (T == 4) product_kernel<EPI, 4><<<dim3(O), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)w, (const XBlock*)x, y, residual, scale, K, O);
+        w, (const XBlock*)x, y, residual, scale, K, O);
     else if (T == 3) product_kernel<EPI, 3><<<dim3(O), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)w, (const XBlock*)x, y, residual, scale, K, O);
+        w, (const XBlock*)x, y, residual, scale, K, O);
     else if (T == 2) product_kernel<EPI, 2><<<dim3(O), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)w, (const XBlock*)x, y, residual, scale, K, O);
+        w, (const XBlock*)x, y, residual, scale, K, O);
     else product_kernel<EPI, 1><<<dim3(O, T), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)w, (const XBlock*)x, y, residual, scale, K, O);
+        w, (const XBlock*)x, y, residual, scale, K, O);
 }
-} // namespace
-void product(const void* w, const void* x, float* y, int K, int O, int T, void* scratch, void* stream) {
-    launch_product<0>(w, x, y, nullptr, nullptr, K, O, T, scratch, stream);
+
+template <int EPI>
+void launch_product(const void* w, const void* x, float* y, uint16_t* residual, const float* scale,
+                    int K, int O, int T, void* scratch, void* stream, int base) {
+    if (base < 0) launch<EPI>(Blocks{static_cast<const WBlock*>(w)}, x, y, residual, scale, K, O, T, scratch, stream);
+    else launch<EPI>(compact(w, K, O, base), x, y, residual, scale, K, O, T, scratch, stream);
 }
-void scaled(const void* w, const void* x, float* y, uint16_t* residual, const float* scale, int K, int O, int T, void* scratch, void* stream) {
-    if (residual) launch_product<2>(w, x, y, residual, scale, K, O, T, scratch, stream);
-    else launch_product<1>(w, x, y, nullptr, scale, K, O, T, scratch, stream);
-}
-void swiglu(const void* gate, const void* up, const void* x, float* y, const float* sg, const float* su,
+
+template <class Matrix>
+void launch_swiglu(Matrix gate, Matrix up, const void* x, float* y, const float* sg, const float* su,
             int K, int O, int T, void* scratch, void* stream) {
     if (T == 3 || T == 4) x = split_rows(x, scratch, K, T, stream);
     if (T == 4) swiglu_product_kernel<4><<<dim3(O), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)gate, (const WBlock*)up, (const XBlock*)x, y, sg, su, K, O);
+        gate, up, (const XBlock*)x, y, sg, su, K, O);
     else if (T == 3) swiglu_product_kernel<3><<<dim3(O), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)gate, (const WBlock*)up, (const XBlock*)x, y, sg, su, K, O);
+        gate, up, (const XBlock*)x, y, sg, su, K, O);
     else if (T == 2) swiglu_product_kernel<2><<<dim3(O), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)gate, (const WBlock*)up, (const XBlock*)x, y, sg, su, K, O);
+        gate, up, (const XBlock*)x, y, sg, su, K, O);
     else swiglu_product_kernel<1><<<dim3(O, T), dim3(32, 4), 0, (cudaStream_t)stream>>>(
-        (const WBlock*)gate, (const WBlock*)up, (const XBlock*)x, y, sg, su, K, O);
+        gate, up, (const XBlock*)x, y, sg, su, K, O);
+}
+} // namespace
+void product(const void* w, const void* x, float* y, int K, int O, int T, void* scratch, void* stream, int base) {
+    launch_product<0>(w, x, y, nullptr, nullptr, K, O, T, scratch, stream, base);
+}
+void scaled(const void* w, const void* x, float* y, uint16_t* residual, const float* scale, int K, int O, int T, void* scratch, void* stream, int base) {
+    if (residual) launch_product<2>(w, x, y, residual, scale, K, O, T, scratch, stream, base);
+    else launch_product<1>(w, x, y, nullptr, scale, K, O, T, scratch, stream, base);
+}
+void swiglu(const void* gate, const void* up, const void* x, float* y, const float* sg, const float* su,
+            int K, int O, int T, void* scratch, void* stream, int gate_base, int up_base) {
+    if (gate_base < 0)
+        launch_swiglu(Blocks{static_cast<const WBlock*>(gate)}, Blocks{static_cast<const WBlock*>(up)},
+                       x, y, sg, su, K, O, T, scratch, stream);
+    else
+        launch_swiglu(compact(gate, K, O, gate_base), compact(up, K, O, up_base),
+                       x, y, sg, su, K, O, T, scratch, stream);
 }
 } // namespace basalt::kernels::nvfp4b

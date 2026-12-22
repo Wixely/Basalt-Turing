@@ -44,6 +44,11 @@ each NVFP4 output row. See [vector fusion](turing-vector-fusions.md) and its lin
 quality evidence. Weight preparation keeps one largest-matrix scratch
 buffer and writes no second model pack.
 
+The [four-bit experiments](turing-format-trials.md) compare that path with
+MXFP4, integer weights and reversible scale compression. They also cover
+the four-token decode loop, the signed E2M1 lookup and the effect of
+system-prompt reuse on time to first token.
+
 ## Recurrent block
 
 `src/kernels/cuda/gdn_window.cu` reuses its split recurrence on Turing, with a

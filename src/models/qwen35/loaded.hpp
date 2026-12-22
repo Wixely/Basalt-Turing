@@ -1,5 +1,6 @@
 // src/models/qwen35/loaded.hpp - the Qwen3.5 pack loader: reads the pack into the shared dense stack, plans the cards and makes the sessions.
 #pragma once
+#include "basalt/kernels/nvfp4_repack.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -101,6 +102,8 @@ private:
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
+    bool pack_scales_ = false;
+    std::map<std::string, kernels::nvfp4p::PackedScales> packed_;
     core::LoadPlan* queue_to_ = &plan_;
     int plan_file_ = 0, stage_file_ = 0;
     int split_at_ = 0;                   // the first layer on the second card (0: no split)

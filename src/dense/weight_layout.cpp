@@ -25,7 +25,7 @@ bool prepare_weight_layout(Model& m, std::string& err) {
                 err = m.o.arch + ": aliased NVFP4 matrices have different dimensions";
                 return false;
             }
-            if (inserted) {
+            if (inserted && linear.nvfp4_base < 0) {
                 const size_t bytes = kernels::nvfp4p::bytes(linear.rows, linear.cols);
                 m.layout_tmp = std::max(m.layout_tmp, bytes);
                 void* weights = const_cast<void*>(linear.w);

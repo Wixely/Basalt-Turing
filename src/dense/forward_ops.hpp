@@ -124,7 +124,7 @@ static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t 
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
     if constexpr (kernels::nvfp4b::available) {
         if (l.type == kTypeNvfp4Blocks) {
-            kernels::nvfp4b::product(l.w, xq, y, (int) l.cols, (int) l.rows, T, m.ws.xq, s);
+            kernels::nvfp4b::product(l.w, xq, y, (int) l.cols, (int) l.rows, T, m.ws.xq, s, l.nvfp4_base);
             return;
         }
     }
@@ -162,7 +162,7 @@ static inline wg::Matrix wmat(const Linear& l, float* y) {
 static inline void prod(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
     if constexpr (kernels::nvfp4b::available) {
         if (l.type == kTypeNvfp4Blocks) {
-            kernels::nvfp4b::scaled(l.w, xq, y, nullptr, l.scale, (int) l.cols, (int) l.rows, T, m.ws.xq, s);
+            kernels::nvfp4b::scaled(l.w, xq, y, nullptr, l.scale, (int) l.cols, (int) l.rows, T, m.ws.xq, s, l.nvfp4_base);
             return;
         }
     }
@@ -199,7 +199,7 @@ static inline void prod_group(Model& m, const float* x, const void* xq, int type
 static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cudaStream_t s) {
     if constexpr (kernels::nvfp4b::available) {
         if (l.type == kTypeNvfp4Blocks) {
-            kernels::nvfp4b::scaled(l.w, yq, nullptr, x, l.scale, (int) l.cols, (int) l.rows, T, m.ws.xq, s);
+            kernels::nvfp4b::scaled(l.w, yq, nullptr, x, l.scale, (int) l.cols, (int) l.rows, T, m.ws.xq, s, l.nvfp4_base);
             return;
         }
     }
@@ -218,10 +218,11 @@ static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t*
 static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x, const void* xq, float* h, int T,
                  cudaStream_t s, void* h16 = nullptr) {
     if constexpr (kernels::nvfp4b::available) {
-        if (gate.type == kTypeNvfp4Blocks && up.type == gate.type && gate.cols == up.cols && gate.rows == up.rows) {
+        if (gate.type == kTypeNvfp4Blocks && up.type == gate.type && gate.cols == up.cols && gate.rows == up.rows &&
+            (gate.nvfp4_base < 0) == (up.nvfp4_base < 0)) {
             float* out = h ? h : m.ws.h;
             kernels::nvfp4b::swiglu(gate.w, up.w, xq, out, gate.scale, up.scale,
-                                    (int) gate.cols, (int) gate.rows, T, m.ws.xq, s);
+                                    (int) gate.cols, (int) gate.rows, T, m.ws.xq, s, gate.nvfp4_base, up.nvfp4_base);
             if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
             return;
         }
@@ -279,7 +280,7 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
     const bool prompt_half = use == ProductUse::FeedForward;
 #endif
     if (prompt_half && l.type == kTypeNvfp4Blocks && T >= kPromptHalfRows) {
-        m.prompt_nvfp4->product(l.w, xq, y, (int)l.rows, (int)l.cols, T, (int)l.rows, s);
+        m.prompt_nvfp4->product(l.w, xq, y, (int)l.rows, (int)l.cols, T, (int)l.rows, s, l.nvfp4_base);
         return;
     }
 #endif
@@ -293,6 +294,9 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
     }
     prefill::mmq::Product p;
     p.w = l.w;
+#if BASALT_CUDA_CC == 75
+    p.nvfp4_base = l.nvfp4_base;
+#endif
     p.type = l.type;
     p.w_rows = l.rows;
     p.w_cols = l.cols;
@@ -771,9 +775,9 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         L.gate.rows == L.up.rows && L.gate.cols == L.up.cols && L.gate.rows == g.n_ff &&
         (prompt_pair || cached_pair)) {
         m.prompt_nvfp4->product_unscaled(L.gate.w, b.xq, b.g, (int)L.gate.rows, (int)L.gate.cols,
-                                         T, (int)L.gate.rows, s);
+                                         T, (int)L.gate.rows, s, L.gate.nvfp4_base);
         const int* exponents = m.prompt_nvfp4->product_unscaled(L.up.w, b.xq, b.u, (int)L.up.rows, (int)L.up.cols,
-                                                                 T, (int)L.up.rows, s);
+                                                                 T, (int)L.up.rows, s, L.up.nvfp4_base);
         kernels::swiglu_scaled_rows(b.g, b.u, post_scale(L.gate), post_scale(L.up), exponents,
                                     b.h, T, g.n_ff, g.n_ff, s);
     } else

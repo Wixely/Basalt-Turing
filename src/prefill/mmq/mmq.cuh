@@ -200,6 +200,9 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
 }
 
 #include "mmq_load_tiles.cuh"
+#if BASALT_CUDA_CC == 75
+#include "../../kernels/cuda/turing/compact_mmq.cuh"
+#endif
 #include "mmq_vec_dot.cuh"
 
 template<ggml_type type, int J, bool fallback>
@@ -381,7 +384,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y, const int offset_y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, const int offset_dst, float * __restrict__ tmp_fixup,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const bool fixup) {
+        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const bool fixup,
+        const int nrows_x, const int nvfp4_base) {
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
@@ -405,7 +409,18 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+#if BASALT_CUDA_CC == 75
+        if constexpr (type == GGML_TYPE_NVFP4) {
+            if (nvfp4_base >= 0)
+                basalt::kernels::nvfp4b::load_compact<J, fallback>(
+                    x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x, nrows_x, nvfp4_base);
+            else
+                load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        } else
+#endif
+        {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        }
         {
             const int * by0 = y + (offset_y + ncols_y * (kb0 * qk / ne_block) * sz);
 #pragma unroll
@@ -464,7 +479,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx) {
+        const uint3 ntx, const int nvfp4_base) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
@@ -554,7 +569,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback>
             (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, false);
+             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, false, nrows_x, nvfp4_base);
         return;
     }
 
@@ -672,7 +687,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback>
             (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup);
+             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup, nrows_x, nvfp4_base);
 
         if (fixup) {
             return;
@@ -838,6 +853,7 @@ struct mmq_args {
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
+    int nvfp4_base = -1;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -892,7 +908,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+             ntx_fd, args.nvfp4_base);
         return;
     }
 
@@ -931,7 +947,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd);
+         ntx_fd, args.nvfp4_base);
 
     if (!fixup_needed) {
         return;

@@ -48,6 +48,7 @@ struct Linear {
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
+    int nvfp4_base = -1;   ///< -1 for ordinary weights, 0..127 for six-bit deltas, 128 for seven-bit scales
 };
 
 struct Layer {

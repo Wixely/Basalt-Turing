@@ -1,3 +1,4 @@
+#include "compact_fixture.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_blocks.hpp"
@@ -398,8 +399,33 @@ bool cancellation_epilogue() {
     std::printf("cancellation_epilogue exact_products=3,6 widths=1,2,3,4 same=%d\n", same);
     return same;
 }
+bool compact_decode() {
+    constexpr int O = CompactFixture::rows, K = CompactFixture::cols;
+    CompactFixture a(false), b(true);
+    DeviceBuffer<uint8_t> wa(a.blocks.size()), wb(b.blocks.size()), ca(a.packed.size()), cb(b.packed.size());
+    wa.put(a.blocks); wb.put(b.blocks); ca.put(a.packed); cb.put(b.packed);
+    DeviceBuffer<float> x(5 * K), y(5 * O), z(5 * O), scale(1);
+    DeviceBuffer<uint8_t> q(5 * K / 32 * 36), scratch(q.count);
+    std::vector<float> input(x.count);
+    for (int i = 0; i < int(x.count); ++i) input[i] = float(i % 37 - 18) / 37;
+    x.put(input); scale.put({0.01f});
+    k::quantize_q8_1_rows(x.p, 5, K, q.p, nullptr);
+    for (int n = 1; n <= 5; ++n) {
+        k::nvfp4b::product(wa.p, q.p, y.p, K, O, n, scratch.p, nullptr);
+        k::nvfp4b::product(ca.p, q.p, z.p, K, O, n, scratch.p, nullptr, a.base);
+        if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        k::nvfp4b::scaled(wb.p, q.p, y.p, nullptr, scale.p, K, O, n, scratch.p, nullptr);
+        k::nvfp4b::scaled(cb.p, q.p, z.p, nullptr, scale.p, K, O, n, scratch.p, nullptr, b.base);
+        if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        k::nvfp4b::swiglu(wa.p, wb.p, q.p, y.p, scale.p, scale.p, K, O, n, scratch.p, nullptr);
+        k::nvfp4b::swiglu(ca.p, cb.p, q.p, z.p, scale.p, scale.p, K, O, n, scratch.p, nullptr, a.base, b.base);
+        if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+    }
+    return true;
+}
 int main() {
     if (!turing_device()) return 77;
+    if (!compact_decode()) return 1;
     bool a = check(17408, 5120), b = check(5120, 17408), c = check(4096, 256);
     bool d = check(7, 64), e = check(5, 192);
     bool f = check_norm_q8();

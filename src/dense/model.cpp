@@ -360,7 +360,7 @@ bool Model::ready_products(std::string& err) {
                 if (!l->w || l->type != kTypeNvfp4Blocks || l->rows != 17408 || l->cols != 5120) continue;
                 const size_t bytes = size_t(l->rows) * l->cols * sizeof(uint16_t);
                 if (bytes > cache_limit - cache_bytes) continue;
-                ffn_cache_plan.push_back({l->w, (int)l->rows, (int)l->cols});
+                ffn_cache_plan.push_back({l->w, (int)l->rows, (int)l->cols, l->nvfp4_base});
                 cache_bytes += bytes;
             }
 #endif

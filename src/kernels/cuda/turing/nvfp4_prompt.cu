@@ -1,3 +1,4 @@
+#include "compact.cuh"
 #include "basalt/prefill/nvfp4_prompt.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -17,26 +18,34 @@ __device__ float scale(unsigned code) {
     return v == 127 ? 0.0f : e == 0 ? float(m) / 1024.0f
                                   : __uint_as_float(((e + 119) << 23) | (m << 20));
 }
-__device__ half2 weight_pair(const uint8_t* b, int k) {
-    const int sb = k / 16, p = k % 16;
-    const int shift = p < 8 ? 0 : 4;
-    const unsigned c0 = (b[4 + sb * 8 + (p & 7)] >> shift) & 15u;
-    const unsigned c1 = (b[4 + sb * 8 + ((p + 1) & 7)] >> shift) & 15u;
+__device__ half2 weight_pair(unsigned c0, unsigned c1, unsigned sc) {
     int v0 = int(__byte_perm(0x03020100u, 0x0c080604u, c0 & 7u) & 255u);
     int v1 = int(__byte_perm(0x03020100u, 0x0c080604u, c1 & 7u) & 255u);
     if (c0 & 8u) v0 = -v0;
     if (c1 & 8u) v1 = -v1;
     const half2 magnitudes = __halves2half2(__int2half_rn(v0), __int2half_rn(v1));
-    const half2 factor = __half2half2(__float2half_rn(scale(b[sb])));
+    const half2 factor = __half2half2(__float2half_rn(scale(sc)));
     return __hmul2(magnitudes, factor);
 }
-__global__ void weight_kernel(const uint8_t* w, half* h, size_t count) {
+__global__ void weight_kernel(const uint8_t* w, half* h, size_t count, int base) {
     // Product columns are multiples of 64, so each output pair shares one weight block.
     const size_t i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
     if (i >= count) return;
-    const uint8_t* b = w + (i / 64) * 36;
-    const int k = i % 64;
-    reinterpret_cast<half2*>(h)[i / 2] = weight_pair(b, k);
+    unsigned c0, c1, sc;
+    if (base < 0) {
+        const uint8_t* b = w + (i / 64) * 36;
+        const int sb = (i / 16) % 4, p = i % 16;
+        const int shift = p < 8 ? 0 : 4;
+        c0 = (b[4 + sb * 8 + (p & 7)] >> shift) & 15u;
+        c1 = (b[4 + sb * 8 + ((p + 1) & 7)] >> shift) & 15u;
+        sc = b[sb];
+    } else {
+        const unsigned codes = w[i / 2];
+        c0 = codes & 15;
+        c1 = codes >> 4;
+        sc = kernels::nvfp4b::compact_scale(w + count / 2, i / 16, base);
+    }
+    reinterpret_cast<half2*>(h)[i / 2] = weight_pair(c0, c1, sc);
 }
 
 __device__ void activation_stage(const uint8_t* q, half* h, int* exponents, int rows, int columns,
@@ -199,7 +208,7 @@ bool Context::cache(const std::vector<CachedWeight>& weights, std::string& error
     half* dst = impl_->cached_weights;
     for (const CachedWeight& w : weights) {
         const size_t n = size_t(w.outputs) * w.columns;
-        weight_kernel<<<(n / 2 + 255) / 256, 256>>>(static_cast<const uint8_t*>(w.weights), dst, n);
+        weight_kernel<<<(n / 2 + 255) / 256, 256>>>(static_cast<const uint8_t*>(w.weights), dst, n, w.base);
         impl_->cached.push_back({w.weights, dst, w.outputs, w.columns});
         dst += n;
     }
@@ -218,7 +227,7 @@ bool Context::has_cached(const void* w) const {
     return false;
 }
 
-void Context::product(const void* w, const void* x, float* y, int outputs, int columns, int tokens, int ld, void* stream) {
+void Context::product(const void* w, const void* x, float* y, int outputs, int columns, int tokens, int ld, void* stream, int base) {
     if (tokens <= 0) return;
     if (!impl_ || !impl_->valid(w, x, y, outputs, columns, tokens, ld)) {
         log::error("basalt", "prompt product: invalid dimensions or scratch capacity");
@@ -228,7 +237,7 @@ void Context::product(const void* w, const void* x, float* y, int outputs, int c
     const core::OnDevice on(p.device);
     const auto s = static_cast<cudaStream_t>(stream);
     const size_t values = size_t(outputs) * columns;
-    weight_kernel<<<(values / 2 + 255) / 256, 256, 0, s>>>(static_cast<const uint8_t*>(w), p.weights, values);
+    weight_kernel<<<(values / 2 + 255) / 256, 256, 0, s>>>(static_cast<const uint8_t*>(w), p.weights, values, base);
     p.run(p.weights, x, y, outputs, columns, tokens, ld, s);
 }
 
@@ -248,7 +257,7 @@ void Context::product_cached(const void* w, const void* x, float* y, int outputs
 }
 
 const int* Context::product_unscaled(const void* w, const void* x, float* y, int outputs, int columns, int tokens,
-                                     int ld, void* stream) {
+                                     int ld, void* stream, int base) {
     if (tokens <= 0) return nullptr;
     if (!impl_ || !impl_->valid(w, x, y, outputs, columns, tokens, ld)) {
         log::error("basalt", "unscaled prompt product: invalid dimensions or scratch capacity");
@@ -263,7 +272,7 @@ const int* Context::product_unscaled(const void* w, const void* x, float* y, int
         }
     const core::OnDevice on(p.device);
     const size_t values = size_t(outputs) * columns;
-    weight_kernel<<<(values / 2 + 255) / 256, 256, 0, s>>>(static_cast<const uint8_t*>(w), p.weights, values);
+    weight_kernel<<<(values / 2 + 255) / 256, 256, 0, s>>>(static_cast<const uint8_t*>(w), p.weights, values, base);
     p.run(p.weights, x, y, outputs, columns, tokens, ld, s, false);
     return p.exponents;
 }

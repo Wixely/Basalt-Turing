@@ -1,3 +1,4 @@
+#include "compact_fixture.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/nvfp4_prompt.hpp"
@@ -185,8 +186,68 @@ bool extremes(bool varied) {
     std::printf("extreme activations, %s scales: maxrel=%.9g %s\n", varied ? "varied" : "uniform", max_rel, ok ? "PASS" : "FAIL");
     return ok;
 }
+bool compact_mmq() {
+    constexpr int O = CompactFixture::rows, K = CompactFixture::cols, T = 475;
+    mmq::Context ctx;
+    DeviceBuffer<float> x(T * K), y(T * O), z(T * O);
+    DeviceBuffer<uint8_t> q(mmq::q8_bytes(T, K));
+    DeviceBuffer<int32_t> ids(T), bounds(2);
+    std::vector<int32_t> index(T);
+    for (int i = 0; i < T; ++i) index[i] = i;
+    ids.put(index);
+    std::mt19937 rng(1701);
+    std::vector<float> input(x.count);
+    for (auto& v : input) v = float(int(rng() % 201) - 100) / 100;
+    x.put(input);
+    for (bool wide : {false, true}) {
+        CompactFixture f(wide);
+        DeviceBuffer<uint8_t> raw(f.blocks.size()), packed(f.packed.size());
+        raw.put(f.blocks);
+        packed.put(f.packed);
+        for (int n : {1, 7, 16, 33, 55, 74, 80, 81, 96, 101, 112, 113, 128, 129, 160, 192, 224, 256, 257, 288,
+                      320, 352, 384, 385, 416, 448, 474, T}) {
+            bounds.put({0, n});
+            mmq::quantize(x.p, nullptr, q.p, GGML_TYPE_NVFP4, K, K, n, nullptr);
+            mmq::Product p;
+            p.w = raw.p; p.type = GGML_TYPE_NVFP4; p.w_rows = O; p.w_cols = K;
+            p.expert_bytes = f.blocks.size(); p.n = 1; p.xq = q.p; p.ids = ids.p; p.bounds = bounds.p;
+            p.total_rows = n; p.max_rows = n; p.dst = y.p; p.ld_dst = O;
+            ctx.run(p, nullptr);
+            p.w = packed.p; p.nvfp4_base = f.base; p.dst = z.p;
+            ctx.run(p, nullptr);
+            if (std::memcmp(y.get().data(), z.get().data(), size_t(n) * O * sizeof(float))) {
+                std::printf("Packed MMQ mismatch at %d tokens, scale base %d\n", n, f.base);
+                return false;
+            }
+        }
+    }
+    std::puts("Packed MMQ matched both scale widths at 28 prompt lengths");
+    return true;
+}
+
+bool compact_prompt() {
+    constexpr int O = CompactFixture::rows, K = CompactFixture::cols, T = 64;
+    for (bool wide : {false, true}) {
+        CompactFixture f(wide);
+        DeviceBuffer<uint8_t> w(f.blocks.size()), c(f.packed.size()), q(mmq::q8_bytes(T, K));
+        w.put(f.blocks); c.put(f.packed);
+        DeviceBuffer<float> x(T * K), y(T * O), z(T * O);
+        x.put(std::vector<float>(x.count, .125f));
+        mmq::quantize(x.p, nullptr, q.p, GGML_TYPE_NVFP4, K, K, T, nullptr);
+        nvfp4::Context ctx;
+        std::string err;
+        if (!ctx.reserve(O * K, K, T, err)) return false;
+        ctx.product(w.p, q.p, y.p, O, K, T, O, nullptr);
+        ctx.product(c.p, q.p, z.p, O, K, T, O, nullptr, f.base);
+        if (y.get() != z.get() || !ctx.cache({{c.p, O, K, f.base}}, err)) return false;
+        ctx.product_cached(c.p, q.p, z.p, O, K, T, O, nullptr);
+        if (y.get() != z.get()) return false;
+    }
+    return true;
+}
 int main() {
     if (!turing_device()) return 77;
+    if (!compact_mmq() || !compact_prompt()) return 1;
     bool ok = true;
     for (int padding : {0, 16}) {
         ok = check(17408, 5120, padding) && ok;
