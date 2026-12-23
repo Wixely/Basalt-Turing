@@ -590,8 +590,8 @@ max-payload-mib.flag = {value = "MIB", type = "int", default = 256}
 max-payload-mib.help = "the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)"
 max-payload-mib.doc = {type = "MiB", default = "`256`", text = "Largest request body the server reads; a bigger one gets a 413."}
 debug.flag = {action = "switch", by_hand = true}
-debug.help = "log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)"
-debug.doc = {type = "switch", default = "off", text = "One log line per request, and the raw model text."}
+debug.help = "log request counts, generation settings and engine decode-gap warnings (--gap-warnings)"
+debug.doc = {type = "switch", default = "off", text = "Log request counts, generation settings and decode-gap warnings."}
 request-lines.flag = {action = "switch"}
 request-lines.help = "echo the engine's per-request summary on stdout, for a supervisor that only sees this output"
 request-lines.doc = {type = "switch", default = "off", text = "Echo the per-request summary on stdout."}

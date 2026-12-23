@@ -239,6 +239,55 @@ class Http(unittest.TestCase):
         self.assertNotIn("api_monitor", self.call("/health")[1])
         self.assertEqual(self.call("/api/monitor?id=deadbeef0000")[0], 404)
 
+    def test_status_and_debug_exclude_generated_text_and_tool_names(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from serve import service
+
+        event = SimpleNamespace(kind="tool_start", text="private-text", call=SimpleNamespace(name="private-tool"))
+        self.svc._note(1, [event])
+        self.assertNotIn("private-", repr(self.svc.status))
+        self.assertNotIn("private-", repr(self.call("/status")))
+        log = io.StringIO()
+        with patch.object(service, "DEBUG", True), redirect_stdout(log):
+            self.ask("/v1/chat/completions")
+        self.assertIn("prompt_tokens=", log.getvalue())
+        self.assertNotRegex(log.getvalue(), r"last=|Hello\.|Thought\.")
+
+    def test_monitor_omits_request_and_reply_content(self):
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    body = {"model": "basalt", "stream": stream}
+                    if path == "/v1/responses":
+                        body["input"] = "private-input"
+                    else:
+                        body.update(max_tokens=64, messages=[{"role": "user", "content": "private-input"}])
+                    if stream:
+                        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                                     headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(req, timeout=10) as response:
+                            frames = response.read()
+                        self.assertIn(b"data:", frames)
+                        self.assertIn({"/v1/messages": b"message_stop", "/v1/responses": b"response.completed"}
+                                      .get(path, b"[DONE]"), frames)
+                    else:
+                        code, reply = self.call(path, body)
+                        self.assertEqual(code, 200)
+                        self.assertIn("Hello.", json.dumps(reply))
+                    listing = self.call("/api/monitor")[1]
+                    record = listing["requests"][0]
+                    self.assertEqual(record["path"], path)
+                    self.assertEqual(record["stream"], stream)
+                    status, detail = self.call("/api/monitor?id=" + record["id"])
+                    self.assertEqual(status, 200)
+                    for value in (listing, detail, list(self.svc.monitor.records)):
+                        self.assertNotRegex(json.dumps(value), r"private-input|Hello\.|Thought\.")
+                    forbidden = {"input", "response", "output", "tools", "reasoning", "tool_calls"}
+                    self.assertFalse(forbidden & detail.keys())
+
     # --- /api/logs
     def state_event(self, response):
         self.assertEqual(response.readline(), b"event: state\n")

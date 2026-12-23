@@ -32,7 +32,7 @@ from serve.service_finish import ServiceFinish
 UNOPENED = ("between", "header")
 
 # diagnostics, off unless the server flag sets them
-DEBUG = False            # --debug: one line per request plus the raw model text
+DEBUG = False            # --debug: request counts and generation settings
 
 
 class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
@@ -135,7 +135,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         reused0 = None                                  # reused prefix of the request's first engine run
         prompt_ms0 = None                               # the first engine run's prompt read time
         timings, before = None, None                    # this request's timings; the engine's `last` before it
-        raw_ids = []                                    # every generated id (--debug)
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
@@ -317,9 +316,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         quoted_n += 1
                                         break
                                     finish = "stop"
-                                    raw_ids.append(t)
                                     break
-                                raw_ids.append(t)
                                 seg.append(t)
                                 watch.token(t, parser.state == "reasoning")
                                 thinking_n += parser.state == "reasoning"
@@ -570,7 +567,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             wrap_up = wrap_up or ("loop" if looped else "budget")
                         for t in extra:
                             n += 1
-                            raw_ids.append(t)
                             thinking_n += parser.state == "reasoning"
                             state0 = parser.state
                             evs = cut(parser.feed(detok.push(t)))
@@ -625,8 +621,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         st, par, path, ids=ids, n=n, finish=finish, cancel=cancel,
                         before=before, reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
-                        cut_thinking=finish == "length" and parser.state == "reasoning",
-                        raw_ids=raw_ids if DEBUG else None)
+                        cut_thinking=finish == "length" and parser.state == "reasoning")
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
@@ -671,12 +666,6 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     """--debug: one compact line per request."""
     if not DEBUG:
         return
-    last = messages[-1] if messages else {}
-    body = last.get("content")
-    if isinstance(body, list):
-        body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
-    preview = (str(body or "")[:80]).replace("\n", " ")
     print(f"[server] req {api}: msgs={len(messages)} tools={len(tools or [])} "
-          f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
-          f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
-          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
+          f"max_new={max_new} thinking={bool(thinking)} stream={bool(req.get('stream'))} "
+          f"prompt_tokens={prompt_tokens}", flush=True)

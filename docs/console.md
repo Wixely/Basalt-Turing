@@ -157,15 +157,10 @@ The next successful save includes the counts accumulated while the file was unav
 
 ## The Requests page
 
-Requests in the top bar (`/api-monitor`) is the request monitor: the recent API calls, with a count of those running. Pick one to
-read it:
+Open **Requests** in the top bar (`/api-monitor`) to see status, timing and token counts for recent calls.
+Select a request to check how long the first token took, how many tokens came from cache and how fast the model generated the reply.
 
-- **Read:** the conversation as sent, then the thinking, the answer and any tool calls, with a line for its timing (time to
-  first token, how much of it went to reading the prompt, the tokens from cache, then the decode rate).
-- **Tools:** the tools the request offered, with their parameters.
-- **Request:** the body as it arrived.
-- **Response:** the JSON body the server replied with; a streamed reply has none, its text is under Read.
+The monitor keeps up to 100 records per model in memory. It excludes prompts, replies, reasoning, tool data and error messages.
+**Clear all** removes completed records and drops active ones when they finish. Restarting the server clears the list.
 
-Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
-All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
-fields cut; Clear all empties it.
+Use `j` and `k` or the arrow keys to move through requests. Press `/` to filter by ID, path or model.

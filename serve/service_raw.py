@@ -99,7 +99,7 @@ class ServiceRaw:
                         self.ensure_loaded()
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                  started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
+                                  started=time.time(), first_token=None, max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)
                         if par:
@@ -150,7 +150,7 @@ class ServiceRaw:
                                     if stops.hit is not None:
                                         piece = piece or ""
                                 if piece:
-                                    self._note_text(n, piece, st, rate, par)
+                                    self._note_text(n, st, rate, par)
                                     yield "piece", piece
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
@@ -237,14 +237,12 @@ class ServiceRaw:
                                 admitted=stamps.get("admitted"), kv_refused=kv_refused,
                             )
                         st["busy"] = False
-                        st.pop("tail", None)
                         if par:
                             self.live_reqs.pop(id(st), None)
                             if self.live_reqs:
                                 self.status.update(list(self.live_reqs.values())[-1][0])
                             else:
                                 self.status.update(busy=False)
-                                self.status.pop("tail", None)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
@@ -256,11 +254,11 @@ class ServiceRaw:
             done["stop_sequence"] = stops.hit
         yield "done", done
 
-    def _note_text(self, n, piece, st, rate, par) -> None:
+    def _note_text(self, n, st, rate, par) -> None:
         """The raw path's per-piece status note (run() notes parsed events; there are none here)."""
         now = time.time()
         with self.status_lock:
-            st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
+            st.update(generated=n, phase="answering")
             if st.get("first_token") is None:
                 st["first_token"] = now
             if par:

@@ -518,7 +518,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                       {"Retry-After": str(RETRY_AFTER_S)})
                 self._json(200, body)
             elif path == "/status":
-                if not self._authorized():                  # it shows the last answer's tail
+                if not self._authorized():
                     return
                 shown = router.shown()
                 with shown.status_lock:
@@ -787,7 +787,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._unknown_model(path, requested)
                     return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    self.svc.monitor.begin(path, req)
+                    self.svc.monitor.begin(path, stream=bool(req.get("stream")))
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms

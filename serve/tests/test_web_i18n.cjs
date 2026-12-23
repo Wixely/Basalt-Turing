@@ -48,15 +48,6 @@ for (const code of ["ar", "es", "fr", "hu", "it", "ko", "ru", "tr", "zh"]) {
   for (const [key, value] of Object.entries(dict.states)) assert.ok(value.length > 0, `${code}.states.${key} is empty`);
 }
 
-// The monitor names each speaker through roles.*: every role the APIs carry has a label in every dictionary,
-// and the transcript renders it through them rather than printing the raw role.
-const roleKeys = ["user", "assistant", "system", "developer", "tool", "prompt", "message", "messages"];
-for (const code of codes) {
-  for (const r of roleKeys) assert.ok(`roles.${r}` in locales[code].strings, `${code}: roles.${r} is missing`);
-}
-const monitorSrc = fs.readFileSync(path.join(webDir, "monitor.js"), "utf8");
-assert.ok(/esc\(roleLabel\(role\)\)/.test(monitorSrc), "monitor.js must render the role through roleLabel");
-for (const r of roleKeys) assert.ok(monitorSrc.includes(`roles.${r}`), `monitor.js does not map the ${r} role`);
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();

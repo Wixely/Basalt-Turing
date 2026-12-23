@@ -19,7 +19,7 @@ class ServiceFinish:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                      generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                      generated=0, started=time.time(), first_token=None,
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None, pass_counts={},
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
@@ -59,10 +59,8 @@ class ServiceFinish:
                 st["passes"] = (st.get("passes") or 0) + 1
 
     def _settle_request(self, st, par, path, *, ids, n, finish, cancel, before, reused0, prompt_ms0,
-                        arrived, admitted, kv_refused, cut_thinking, raw_ids):
-        """Settle status and history under the fifo, before the next request sets its own; the request's timings (None
-        when no DONE line arrived). `cut_thinking`: the cap ended the reply inside the thinking; `raw_ids`: the
-        generated ids to print (--debug), else None."""
+                        arrived, admitted, kv_refused, cut_thinking):
+        """Settle status and history before the next request starts. Return timings if DONE arrived."""
         timings = None
         with self.status_lock:
             if st.get("busy"):
@@ -80,19 +78,13 @@ class ServiceFinish:
                     print("[server] warning: max tokens reached while thinking, no answer "
                           "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
                           flush=True)
-                if raw_ids:
-                    print(f"[server] raw: {self.tok.decode(raw_ids)!r}", flush=True)
             st["busy"] = False
-            st.pop("tail", None)                     # drop the tail once done
-            st.pop("tool", None)
             if par:
                 self.live_reqs.pop(id(st), None)
                 if self.live_reqs:              # the newest request still running
                     self.status.update(list(self.live_reqs.values())[-1][0])
                 else:
                     self.status.update(busy=False)
-                    self.status.pop("tail", None)
-                    self.status.pop("tool", None)
         return timings
 
     def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,

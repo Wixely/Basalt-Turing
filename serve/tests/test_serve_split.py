@@ -146,7 +146,7 @@ class SplitListeners(unittest.TestCase):
         self.assertEqual(_request(self.api_port, "/api-monitor", "k3y")[0], 404)
         self.assertEqual(_request(self.api_port, "/api/monitor", "k3y")[0], 404)   # the key does not bring them back
         self.assertEqual(_request(self.api_port, "/api/state/stream", "k3y")[0], 404)
-        self.assertEqual(_request(self.api_port, "/status", "k3y")[0], 404)         # it shows the live answer's tail
+        self.assertEqual(_request(self.api_port, "/status", "k3y")[0], 404)
         self.assertEqual(_request(self.api_port, "/v1/chat/completions", "k3y", "POST",
                                   {"messages": [{"role": "user", "content": "hi"}]})[0], 200)
         self.assertEqual(_request(self.api_port, "/metrics", "k3y")[0], 200)
