@@ -415,6 +415,28 @@ class ConfigFile(unittest.TestCase):
 
 
 class Precedence(unittest.TestCase):
+    def test_chat_cache(self):
+        preset = ["--prompt-cache", "6", "--prompt-cache-root", "2048",
+                  "--conversation-cache-mib", "6144", "--conversation-cache-slots", "12",
+                  "--conversation-cache-eviction", "lru"]
+        self.assertEqual(parse([])[2:], ([], []))
+        self.assertEqual(parse(["--chat-cache"])[3], preset)
+        cfg = {"engine": {"chat-cache": True}}
+        self.assertEqual(parse([], cfg)[2], preset)
+        self.assertEqual(parse(["--no-chat-cache"], cfg)[2:], ([], []))
+        self.assertEqual(parse([], {"server": {"chat-cache": False}, **cfg})[2:], ([], []))
+
+    def test_chat_cache_explicit_settings(self):
+        _, _, file, cli = parse(["--chat-cache", "--conversation-cache-mib=1024"],
+                                {"engine": {"prompt-cache": 0}})
+        self.assertEqual(flag_value(file + cli, "--prompt-cache"), "6")
+        self.assertEqual(flag_value(cli, "--conversation-cache-mib"), "1024")
+        self.assertEqual(cli.count("--conversation-cache-mib"), 1)
+        _, _, file, cli = parse(["--conversation-cache-slots", "8"],
+                                {"engine": {"chat-cache": True, "prompt-cache-root": 512}})
+        self.assertEqual(flag_value(file, "--prompt-cache-root"), "512")
+        self.assertEqual(flag_value(file + cli, "--conversation-cache-slots"), "8")
+
     def test_server_options(self):
         a, *_ = parse([], {"server": {"port": 9000, "alias": "cfg"}})
         self.assertEqual((a.port, a.alias), (9000, "cfg"))

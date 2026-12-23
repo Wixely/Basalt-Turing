@@ -26,7 +26,7 @@ Several models share one server. A request's `model` field picks one, and one is
 - `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
-- An entry takes engine flags and these server options: `gpu`, `vision`, `image-max-tokens`, `image-default-tokens`, `max-running`, `kv-pool`, `idle-sleep`,
+- An entry takes engine flags and these server options: `gpu`, `vision`, `image-max-tokens`, `image-default-tokens`, `max-running`, `chat-cache`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
 - `image-max-tokens` sets the resident encoder's limit for each image, from 64 to 4096 merged tokens. The default is

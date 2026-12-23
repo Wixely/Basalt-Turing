@@ -381,6 +381,15 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     return out
 
 
+CHAT_CACHE = {
+    "--prompt-cache": "6",
+    "--prompt-cache-root": "2048",
+    "--conversation-cache-mib": "6144",
+    "--conversation-cache-slots": "12",
+    "--conversation-cache-eviction": "lru",
+}
+
+
 def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), model_argv=(), words=()):
     """(args, argv, file_words, cli_words): parsed options, their source words and the engine words from each.
     The engine reads its flags in order and a later one wins, so file words then command-line words keep
@@ -389,6 +398,11 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     cli_words = split_engine_extras(extras)
     file_argv, file_words = [*server_argv, *model_argv], list(words)
     a = ap.parse_known_args(file_argv + cli)[0]
+    if a.chat_cache:
+        target = cli_words if a_cli.chat_cache else file_words
+        for flag, value in CHAT_CACHE.items():
+            if flag not in target:
+                target.extend([flag, value])
     a.skipped = []
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}

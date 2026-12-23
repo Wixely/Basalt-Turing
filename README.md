@@ -346,6 +346,14 @@ bin/basalt serve --python "$PWD/.venv/bin/python" --config sandstone.json \
   --lazy --idle-unload 60 --min-free-vram-mib 24000
 ```
 
+If you often switch between chats, add `--chat-cache` to the launch
+command or set `"chat-cache": true` in the model entry. Each engine
+can keep up to 12 conversations in 6 GiB of pinned system RAM while
+loaded. The preset is off by default. Use `--no-chat-cache` to turn
+off a preset from the config file. Explicit cache flags still apply.
+See the [multi-turn measurements](docs/architecture/turing-format-trials/cache.md#longer-histories-and-varied-tasks)
+for timing and output differences.
+
 In another terminal, try a short request.
 
 ```sh
