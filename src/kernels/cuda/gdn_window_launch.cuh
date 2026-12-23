@@ -24,6 +24,13 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         basalt::log::error("basalt", "dec_gdn_rec: chain rows and raw output storage required");
         std::exit(1);
     }
+    if ((n_tok == 3 || n_tok == 4) && a.n_embd == 5120 && a.h_v == 48 && a.h_k == 16 &&
+        !a.nk && !a.stamps && !a.o) {
+        rec_head_kernel<<<a.h_v, dim3(128, 4), 0, (cudaStream_t) stream>>>(a, n_tok);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     DecRecArgs split = a;
     if (!split.o) split.o = split.y;
     dec_gdn_rec_split(split, n_tok, stream);

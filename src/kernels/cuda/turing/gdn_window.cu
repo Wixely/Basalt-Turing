@@ -23,6 +23,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace cg = cooperative_groups;
@@ -122,6 +123,11 @@ template<int NJ, int M, bool DIRECT>
 struct RecSmem<NJ, M, true, DIRECT> : RecSmemCore<M> {
     static constexpr bool direct_weights = DIRECT;
     uint4 wab[2][DIRECT ? 1 : 32 * NJ];         // the head's alpha and beta rows
+};
+
+// All four column groups of a head share a block for short verification windows.
+struct HeadSmem : RecSmem<20, 4, true, true> {
+    float output[4][32];
 };
 
 // Alpha and beta of head for token t: two warp sums over one read of the activations.
@@ -455,7 +461,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             const float oc = (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) *
                              rsqrtf((float) S);
             if constexpr (SPLIT) {
-                a.o[(size_t) t * value_dim + head * S + col] = oc;
+                if constexpr (std::is_same_v<Smem, HeadSmem>) sm.output[t][lane] = oc;
+                else a.o[(size_t) t * value_dim + head * S + col] = oc;
             } else {
                 const float sq_part = sq32(oc);
                 sm.oc[t][lane] = oc;
@@ -879,6 +886,23 @@ __device__ __forceinline__ void rec_norm_stage(const DecRecArgs& a, int T, int b
     for (int r = 0; r < 4; ++r)
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
+// Each of the four warps in a column group normalizes one token. Read
+// the four partial sums in the same order as rec_norm_stage.
+__global__ void __launch_bounds__(512) rec_head_kernel(DecRecArgs a, int T) {
+    __shared__ HeadSmem sm[4];
+    const int head = blockIdx.x, rank = threadIdx.y, lane = threadIdx.x % 32, t = threadIdx.x / 32;
+    rec_block<4, 20, true>(a, T, head, rank, sm[rank], nullptr);
+    __syncthreads();
+    if (t >= T) return;
+    float q[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) q[r] = sq32(sm[r].output[t][lane]);
+    const int col = 32 * rank + lane;
+    const float ss = q[0] + q[1] + q[2] + q[3];
+    norm_q8(a, t, head, a.h_v, rank, lane, sm[rank].output[t][lane], ss, a.gamma[col],
+            a.z[(t * a.h_v + head) * S + col]);
+}
+
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
     rec_norm_stage(a, T, blockIdx.x, threadIdx.x);
 }

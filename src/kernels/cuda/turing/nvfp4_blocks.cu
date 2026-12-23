@@ -58,6 +58,7 @@ __global__ void split_q8(const int* src, int* dst, int blocks) {
 }
 
 const void* split_rows(const void* x, void* scratch, int K, int T, void* stream) {
+    if (x == scratch) return x;
     const int blocks = T * (K / 32);
     split_q8<<<(8 * blocks + 127) / 128, 128, 0, (cudaStream_t)stream>>>((const int*)x, (int*)scratch, blocks);
     return scratch;

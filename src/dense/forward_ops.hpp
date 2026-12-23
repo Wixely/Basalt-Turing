@@ -88,8 +88,10 @@ static inline const void* wnorm(Model& m, const float* x, const float* w, float*
                   cudaStream_t s) {
     if constexpr (kernels::nvfp4b::available) {
         if (type == kTypeNvfp4Blocks) {
-            kernels::nvfp4b::norm_pack(x, w, eps, cols, T, m.ws.x8, xn, s);
-            return m.ws.x8;
+            const bool split = T == 3 || T == 4;
+            void* packed = split ? m.ws.xq : m.ws.x8;
+            kernels::nvfp4b::norm_pack(x, w, eps, cols, T, packed, xn, s, split);
+            return packed;
         }
     }
     if (on_wg(type)) {
@@ -104,8 +106,10 @@ static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, flo
                   cudaStream_t s) {
     if constexpr (kernels::nvfp4b::available) {
         if (type == kTypeNvfp4Blocks) {
-            kernels::nvfp4b::norm_pack(x, w, eps, cols, T, m.ws.x8, xn, s);
-            return m.ws.x8;
+            const bool split = T == 3 || T == 4;
+            void* packed = split ? m.ws.xq : m.ws.x8;
+            kernels::nvfp4b::norm_pack(x, w, eps, cols, T, packed, xn, s, split);
+            return packed;
         }
     }
     if (on_wg(type)) {

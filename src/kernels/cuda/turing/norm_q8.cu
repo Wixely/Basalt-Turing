@@ -11,7 +11,7 @@ namespace {
 __device__ __forceinline__ float widen(float x) { return x; }
 __device__ __forceinline__ float widen(uint16_t x) { return __bfloat162float(__ushort_as_bfloat16(x)); }
 
-template <class X>
+template <bool Split, class X>
 __device__ void norm_stage(const X* x, const float* w, float eps, int64_t K, block_q8_1* q, float* xn, int row,
                            int tid, float* red) {
     const X* xr = x + (int64_t)row * K;
@@ -47,27 +47,32 @@ __device__ void norm_stage(const X* x, const float* w, float eps, int64_t K, blo
             sum += __shfl_xor_sync(mask, sum, off);
         }
         const float d = q8_1_finite(amax / 127.0f);
-        block_q8_1& out = q[(int64_t)row * (K / 32) + block];
+        const int64_t index = (int64_t)row * (K / 32) + block;
+        auto* codes = Split ? reinterpret_cast<int8_t*>(q) + index * 32 : q[index].qs;
+        auto* ds = Split ? reinterpret_cast<half2*>(reinterpret_cast<int8_t*>(q) + gridDim.x * K) + index
+                         : &q[index].ds;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) out.qs[lane + 8 * j] = q8_1_quant(value[j], d, amax);
-        if (lane == 0) out.ds = q8_1_ds(d, sum);
+        for (int j = 0; j < 4; ++j) codes[lane + 8 * j] = q8_1_quant(value[j], d, amax);
+        if (lane == 0) *ds = q8_1_ds(d, sum);
     }
 }
 
-template <class X>
+template <bool Split, class X>
 __global__ void norm_kernel(const X* x, const float* w, float eps, int64_t K, block_q8_1* q, float* xn) {
     __shared__ float red[32];
-    norm_stage(x, w, eps, K, q, xn, blockIdx.x, threadIdx.x, red);
+    norm_stage<Split>(x, w, eps, K, q, xn, blockIdx.x, threadIdx.x, red);
 }
 } // namespace
 
-void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* q, float* xn, void* stream) {
+void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* q, float* xn, void* stream, bool split) {
     if (T <= 0) return;
-    norm_kernel<<<T, 512, 0, (cudaStream_t)stream>>>(x, w, eps, K, (block_q8_1*)q, xn);
+    if (split) norm_kernel<true><<<T, 512, 0, (cudaStream_t)stream>>>(x, w, eps, K, (block_q8_1*)q, xn);
+    else norm_kernel<false><<<T, 512, 0, (cudaStream_t)stream>>>(x, w, eps, K, (block_q8_1*)q, xn);
 }
 
-void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* q, float* xn, void* stream) {
+void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* q, float* xn, void* stream, bool split) {
     if (T <= 0) return;
-    norm_kernel<<<T, 512, 0, (cudaStream_t)stream>>>(x, w, eps, K, (block_q8_1*)q, xn);
+    if (split) norm_kernel<true><<<T, 512, 0, (cudaStream_t)stream>>>(x, w, eps, K, (block_q8_1*)q, xn);
+    else norm_kernel<false><<<T, 512, 0, (cudaStream_t)stream>>>(x, w, eps, K, (block_q8_1*)q, xn);
 }
 } // namespace basalt::kernels::nvfp4b

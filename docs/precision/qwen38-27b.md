@@ -331,3 +331,42 @@ prompts, responses and GPU samples.
 - Default executable SHA-256 `395b143a3203371bb39e9b9b24826f486f48d4da14c1e7a692abf5ad28187300`
 - Opt-in executable SHA-256 `0a86582e454ffd61e4077540b478db0d16e8f73e49f0f23b64bd4d7c2ed5e794`
 - Archive SHA-256 `3de2ac857cc941a533367446f82c661adcb09c09b664ecf25e1f298418038f18`
+
+## Turing verification windows
+
+On 2026-12-22 and 2026-12-23 we compared the packed NVFP4 reader at
+`74ad2d62b` with [direct Q8 packing and fused Gated DeltaNet](../architecture/turing-format-trials/verification.md)
+(build tree `2d330496c1c25fe40a9df554513dc24d2804a82f`). We ran both
+builds at each window size on one Linux Quadro RTX 8000 at 250 W.
+Each run scored the same 25,500 positions across all 100 WikiText chunks.
+
+All four rows.tsv files matched byte for byte. The intervals below
+use 2,000 whole-chunk bootstrap samples with seed 42.
+
+| Metric against BF16 | Both builds, both widths | 95% interval |
+| --- | ---: | ---: |
+| Mean KLD | 0.02277484 | 0.02111378 to 0.02461341 |
+| Top-1 agreement | 93.3412% | 92.9765% to 93.6785% |
+| Perplexity ratio | 1.012828 | 1.008930 to 1.016864 |
+
+At each width the paired differences in mean KLD and top-1 agreement
+were zero with 95% intervals [0, 0]. Candidate/baseline perplexity was
+1 with interval [1, 1]. The published chat suite had no matching
+Qwen3.8 27B reference at review on 2026-12-23.
+
+Run each engine with `T=4` and `T=3`, using a separate log directory
+for each run and the Qwen3.8-27B-QUASAR-NVFP4 pack.
+
+```sh
+basalt-bench --engine "$ENGINE" --model "$PACK" --fixtures data/bench \
+  --kld 100 --kld-t "$T" --kld-base "$REFERENCE" --spec "$T" \
+  --seed 42 -o json --logs "$LOGS" -- --max-context 4096 --kv fp16 \
+  --max-running 1 --prompt-cache 0
+```
+
+SHA-256 checksums
+
+- [BF16 reference](https://huggingface.co/datasets/jesdga/basalt-kld-bases/blob/main/qwen38-27b-bf16-base.kld) `9ffb3bd9ca44bd10b7fbf1f52b6691aad929778704299f084e65fdd19e482f30`
+- Baseline engine `c76fffff4502877f991ee31060e0259213c1052f31f044097ec12e7358df06a4`
+- Candidate engine `52af7219defb25c87a69616fb0485f01a8c14a9b080a7ee7e6161855ef3207e5`
+- Each score file `42f168042ed698779c7fffa2c2bd23fdcfcee8678f972e51b1b743b6c3993553`

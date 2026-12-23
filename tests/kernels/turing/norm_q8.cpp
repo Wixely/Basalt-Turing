@@ -72,6 +72,16 @@ template <class X> bool check(int K, int mode) {
         same &= std::memcmp(reference.data(), actual.data(), (size_t)n * K * 4) == 0 &&
                 std::memcmp(qref.data(), q.data(), (size_t)n * (K / 32) * 36) == 0;
     }
+    for (int n : {3, 4}) {
+        k::nvfp4b::norm_pack(dx.p, dw.p, 1e-6f, K, n, newq.p, newx.p, nullptr, true);
+        actual = newx.get();
+        q = newq.get();
+        same &= std::memcmp(reference.data(), actual.data(), (size_t)n * K * 4) == 0;
+        for (int b = 0; b < n * K / 32; ++b) {
+            same &= std::memcmp(qref.data() + b * 36 + 4, q.data() + b * 32, 32) == 0;
+            same &= std::memcmp(qref.data() + b * 36, q.data() + n * K + b * 4, 4) == 0;
+        }
+    }
     auto moved = x;
     std::copy(x.begin(), x.begin() + K, moved.begin() + 8 * K);
     dx.put(moved);
@@ -106,12 +116,12 @@ template <class X> bool check(int K, int mode) {
     return same && maxrel < 2e-6;
 }
 
-void bench() {
+void bench(int rows) {
     constexpr int K = 5120;
-    DeviceBuffer<uint16_t> x(K);
-    DeviceBuffer<float> w(K), out(K);
-    DeviceBuffer<unsigned char> q(K / 32 * 36);
-    x.put(std::vector<uint16_t>(K, 0x3f80));
+    DeviceBuffer<uint16_t> x(rows * K);
+    DeviceBuffer<float> w(K), out(rows * K);
+    DeviceBuffer<unsigned char> q(rows * K / 32 * 36);
+    x.put(std::vector<uint16_t>(rows * K, 0x3f80));
     w.put(std::vector<float>(K, .7f));
     cuda_check(cudaDeviceSynchronize());
     cudaStream_t stream;
@@ -121,7 +131,8 @@ void bench() {
     for (int fused = 0; fused < 2; ++fused) {
         cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
         for (int i = 0; i < 32; ++i) {
-            if (fused) k::nvfp4b::norm_pack(x.p, w.p, 1e-6f, K, 1, q.p, out.p, stream);
+            if (fused || rows > 1)
+                k::nvfp4b::norm_pack(x.p, w.p, 1e-6f, K, rows, q.p, out.p, stream, rows > 1 && fused);
             else {
                 k::rms_norm_rows(x.p, w.p, out.p, 1, K, 1e-6f, stream);
                 k::quantize_q8_1_rows(out.p, 1, K, q.p, stream);
@@ -143,9 +154,9 @@ void bench() {
         float ms;
         cuda_check(cudaEventElapsedTime(&ms, start, end));
         const double us = ms * 1000 / (64 * 32);
-        const size_t bytes = K * (12 + (fused ? 0 : 4)) + K / 32 * 36;
-        std::printf("norm_q8 run=%d fused=%d K=5120 rows=1 us=%.6f logical_GBps=%.6f\n",
-                    run + 1, fused, us, bytes / (us * 1000));
+        const size_t bytes = rows * (K * (12 + (fused || rows > 1 ? 0 : 4)) + K / 32 * 36);
+        std::printf("norm_q8 run=%d fused=%d split=%d K=5120 rows=%d us=%.6f logical_GBps=%.6f\n",
+                    run + 1, fused || rows > 1, rows > 1 && fused, rows, us, bytes / (us * 1000));
     }
     cuda_check(cudaEventDestroy(start));
     cuda_check(cudaEventDestroy(end));
@@ -168,6 +179,6 @@ bool check_norm_q8() {
     }
     std::printf("norm_q8 reference_hash=%016llx\n", (unsigned long long)output_hash);
     ok &= output_hash == 0x12bfef70e65ddfe0ull;
-    bench();
+    for (int rows : {1, 3, 4}) bench(rows);
     return ok;
 }

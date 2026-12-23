@@ -12,6 +12,7 @@ use another path.
 - [Reading packed weights during prefill and generation](turing-format-trials/reader.md)
 - [Reusing system prompts across chats](turing-format-trials/cache.md)
 - [Scale conversion, compression, context and speculative decoding](turing-format-trials/results.md)
+- [Faster verification and branching conversations](turing-format-trials/verification.md)
 
 ## What can round-trip?
 

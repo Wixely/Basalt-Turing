@@ -414,12 +414,24 @@ bool compact_decode() {
         k::nvfp4b::product(wa.p, q.p, y.p, K, O, n, scratch.p, nullptr);
         k::nvfp4b::product(ca.p, q.p, z.p, K, O, n, scratch.p, nullptr, a.base);
         if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        if (n == 3 || n == 4) {
+            k::nvfp4b::product(ca.p, scratch.p, z.p, K, O, n, scratch.p, nullptr, a.base);
+            if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        }
         k::nvfp4b::scaled(wb.p, q.p, y.p, nullptr, scale.p, K, O, n, scratch.p, nullptr);
         k::nvfp4b::scaled(cb.p, q.p, z.p, nullptr, scale.p, K, O, n, scratch.p, nullptr, b.base);
         if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        if (n == 3 || n == 4) {
+            k::nvfp4b::scaled(cb.p, scratch.p, z.p, nullptr, scale.p, K, O, n, scratch.p, nullptr, b.base);
+            if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        }
         k::nvfp4b::swiglu(wa.p, wb.p, q.p, y.p, scale.p, scale.p, K, O, n, scratch.p, nullptr);
         k::nvfp4b::swiglu(ca.p, cb.p, q.p, z.p, scale.p, scale.p, K, O, n, scratch.p, nullptr, a.base, b.base);
         if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        if (n == 3 || n == 4) {
+            k::nvfp4b::swiglu(ca.p, cb.p, scratch.p, z.p, scale.p, scale.p, K, O, n, scratch.p, nullptr, a.base, b.base);
+            if (std::memcmp(y.get().data(), z.get().data(), n * O * 4)) return false;
+        }
     }
     return true;
 }

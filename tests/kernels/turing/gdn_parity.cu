@@ -216,6 +216,21 @@ void run(Fixture &f, GdnGate act) {
     Error h_error, gates_error, y_error, state_error;
     std::vector<float> full_y;
     std::vector<uint8_t> full_q8;
+    for (int n : {3, 4}) {
+        f.state.put(f.initial);
+        DecRecArgs split = f.args;
+        split.o = f.raw.p;
+        dec_gdn_rec(split, n, nullptr);
+        auto y = f.y.get();
+        auto q = f.yq.get();
+        auto state = f.state_out.get();
+        f.y.put(std::vector<float>(T * V, 0));
+        f.yq.put(std::vector<uint8_t>(T * V / 32 * 36, 0));
+        dec_gdn_rec(f.args, n, nullptr);
+        if (!std::equal(y.begin(), y.begin() + n * V, f.y.get().begin()) ||
+            !std::equal(q.begin(), q.begin() + n * V / 32 * 36, f.yq.get().begin()) ||
+            state != f.state_out.get()) ++failures;
+    }
     for (int n : {16, 8, 4, 2, 1}) {
         f.state.put(f.initial);
         dec_gdn_rec(f.args, n, nullptr);
@@ -340,22 +355,22 @@ void segmented(Fixture &f) {
     error.print("segmented");
     std::printf("segmented failures=%d\n", failures);
 }
-void bench(Fixture &f) {
+void bench(Fixture &f, int n) {
     f.args.state_out = nullptr;
     cudaEvent_t begin, end;
     cuda_check(cudaEventCreate(&begin));
     cuda_check(cudaEventCreate(&end));
-    dec_gdn_rec(f.args, 1, nullptr);
+    dec_gdn_rec(f.args, n, nullptr);
     cuda_check(cudaDeviceSynchronize());
     cuda_check(cudaEventRecord(begin));
     for (int i = 0; i < 8; ++i)
-        dec_gdn_rec(f.args, 1, nullptr);
+        dec_gdn_rec(f.args, n, nullptr);
     cuda_check(cudaEventRecord(end));
     cuda_check(cudaEventSynchronize(end));
     float ms;
     cuda_check(cudaEventElapsedTime(&ms, begin, end));
-    const size_t bytes = StateAll * 4 + HV * H * 4 + C * 16 + (C + H + 2 * V) * 4;
-    std::printf("GDN H=5120 HK=16 HV=48 T=1 us/call=%.3f logical_read_GB/s=%.3f repetitions=8\n", ms * 1000 / 8,
+    const size_t bytes = StateAll * 4 + HV * H * 4 + C * 16 + n * (C + H + 2 * V) * 4;
+    std::printf("GDN H=5120 HK=16 HV=48 T=%d us/call=%.3f logical_read_GB/s=%.3f repetitions=8\n", n, ms * 1000 / 8,
                 bytes * 8 / (ms * 1e6));
     cuda_check(cudaEventDestroy(begin));
     cuda_check(cudaEventDestroy(end));
@@ -366,7 +381,7 @@ int main(int argc, char **argv) {
         return 77;
     Fixture f;
     if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
-        bench(f);
+        for (int n : {1, 3, 4}) bench(f, n);
         return 0;
     }
     run(f, GdnGate::Sigmoid);
