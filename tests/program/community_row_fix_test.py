@@ -75,10 +75,6 @@ def check(community, *flags):
     return r.returncode, r.stdout
 
 
-def compare(flag, files):
-    return subprocess.run([exe, flag], input="".join(path + "\n" for path in files), capture_output=True, text=True)
-
-
 with tempfile.TemporaryDirectory() as d:
     # the bench's file is the checker's house format, at the checker's path
     for case in ("plain", "odd"):
@@ -239,9 +235,9 @@ with tempfile.TemporaryDirectory() as d:
         a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
         cb.write_text(a, cb.canonical_row(row()))
         cb.write_text(b, cb.canonical_row(other))
-        ran = compare("--dup", [a, b])
+        ran = subprocess.run([exe, "--dup", a, b], capture_output=True, text=True)
         cpp_same = ran.stdout.split() == ["1", "0"]
-        ids = compare("--ids", [a, b]).stdout.split()
+        ids = subprocess.run([exe, "--ids", a, b], capture_output=True, text=True).stdout.split()
         ok = cpp_same == same == cb.same_setup(row(), other) and ids == [cb.row_id(row()), cb.row_id(other)]
         if ok and same and ids[0] != ids[1]:   # one setup under two ids: the checker names the clash
             code, out = check(fresh(d, row(), other))
