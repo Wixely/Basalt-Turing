@@ -15,11 +15,12 @@ endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
+get_filename_component(SANDSTONE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+include(${SANDSTONE_ROOT}/cmake/platform.cmake)
 enable_testing()
 add_executable(turing_nvfp4_repack nvfp4_repack.cpp)
 target_include_directories(turing_nvfp4_repack PRIVATE ../../../include)
 add_test(NAME turing_nvfp4_repack COMMAND turing_nvfp4_repack)
-get_filename_component(SANDSTONE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 add_executable(turing_window_parity
   window_parity.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/turing/window_gemm.cu)
@@ -56,6 +57,10 @@ target_compile_definitions(turing_prepare_parity PRIVATE BASALT_CUDA_CC=75)
 add_test(NAME turing_prepare_parity COMMAND turing_prepare_parity --prepare-only)
 set_tests_properties(turing_prepare_parity PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 180)
 add_executable(turing_dense_parity ../dense_ops_parity.cpp
+  ${SANDSTONE_ROOT}/src/kernels/cuda/native_mmvq.cu
+  ${SANDSTONE_ROOT}/src/kernels/cuda/native_mmvq_mx.cu
+  ${SANDSTONE_ROOT}/src/kernels/cuda/native_mmvq_wide_q80.cu
+  ${SANDSTONE_ROOT}/src/kernels/cuda/native_mmvq_wide_kquant.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/dense_ops.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/turing/dense_projections.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/gdn_gates.cu
@@ -136,7 +141,6 @@ target_compile_definitions(turing_attn_chain PRIVATE BASALT_CUDA_CC=75)
 add_test(NAME turing_attn_chain COMMAND turing_attn_chain)
 set_tests_properties(turing_attn_chain PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 180)
 
-include(${SANDSTONE_ROOT}/cmake/platform.cmake)
 add_library(turing_mmq_quants STATIC ${SANDSTONE_ROOT}/src/kernels/cpu/ggml/ggml_quants.c)
 target_include_directories(turing_mmq_quants PUBLIC ${SANDSTONE_ROOT}/include
   PRIVATE ${SANDSTONE_ROOT}/src/kernels/cpu/ggml)
@@ -177,20 +181,31 @@ target_link_libraries(turing_nvfp4_prompt PRIVATE turing_mmq CUDA::cublas)
 add_test(NAME turing_nvfp4_prompt COMMAND turing_nvfp4_prompt)
 set_tests_properties(turing_nvfp4_prompt PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 600)
 
+add_library(turing_iq STATIC
+  ${SANDSTONE_ROOT}/src/kernels/cuda/iq_kernels.cu
+  ${SANDSTONE_ROOT}/src/kernels/cuda/exl3_kernels.cu)
+target_compile_definitions(turing_iq PRIVATE BASALT_CUDA_CC=75)
+target_link_libraries(turing_iq PUBLIC turing_mmq_quants)
+target_link_libraries(turing_dense_parity PRIVATE turing_iq)
 add_executable(turing_nvfp4_blocks nvfp4_blocks.cpp norm_q8.cpp
   ${SANDSTONE_ROOT}/src/kernels/cuda/turing/nvfp4_blocks.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/turing/norm_q8.cu
-  ${SANDSTONE_ROOT}/src/kernels/cuda/iq_kernels.cu
-  ${SANDSTONE_ROOT}/src/kernels/cuda/exl3_kernels.cu
   ${SANDSTONE_ROOT}/src/kernels/cuda/dense_ops.cu)
 target_include_directories(turing_nvfp4_blocks PRIVATE ${SANDSTONE_ROOT}/include)
 target_compile_definitions(turing_nvfp4_blocks PRIVATE BASALT_CUDA_CC=75)
-target_link_libraries(turing_nvfp4_blocks PRIVATE turing_mmq_quants)
+target_link_libraries(turing_nvfp4_blocks PRIVATE turing_iq)
 if(MSVC)
+  target_compile_options(turing_iq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
   target_compile_options(turing_nvfp4_blocks PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 add_test(NAME turing_nvfp4_blocks COMMAND turing_nvfp4_blocks)
 set_tests_properties(turing_nvfp4_blocks PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 600)
+
+add_executable(turing_kv4_decode ../narrow_bf16_parity.cu)
+target_include_directories(turing_kv4_decode PRIVATE ${SANDSTONE_ROOT}/include)
+target_compile_definitions(turing_kv4_decode PRIVATE BASALT_CUDA_CC=75)
+add_test(NAME turing_kv4_decode COMMAND turing_kv4_decode)
+set_tests_properties(turing_kv4_decode PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 60)
 
 get_property(_turing_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_turing_target IN LISTS _turing_targets)

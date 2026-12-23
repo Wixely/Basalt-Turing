@@ -12,6 +12,8 @@ get_target_property(_turing_kernels kernels SOURCES)
 list(REMOVE_ITEM _turing_kernels src/kernels/cuda/gdn_prompt.cu src/kernels/cuda/gdn_window.cu)
 if(TARGET dense)
   list(REMOVE_ITEM _turing_kernels src/kernels/cuda/native_mmvq.cu src/kernels/cuda/q80_screen.cu)
+  # The dense build omits kernels_tile but still needs grouped-query attention.
+  list(APPEND _turing_kernels src/kernels/cuda/gqa_attn.cu)
 endif()
 list(APPEND _turing_kernels src/kernels/cuda/turing/gdn_prompt.cu src/kernels/cuda/gdn_gates.cu
   src/kernels/cuda/turing/gdn_window.cu

@@ -3,8 +3,10 @@
 // every E2M1 byte at every UE4M3 scale byte in each byte of the word, bit for bit, NaNs included (their bits against the
 // other route; the host only says NaN).  Built with CUDA 13.2 or later this checks the direct instruction against the
 // fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Exit 77 without a GPU.
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -19,12 +21,14 @@ namespace {
 
 constexpr int kN = 1 << 16;
 
+#if BASALT_CUDA_CC != 75
 // i: two E4M3 bytes
 __global__ void e4m3(unsigned* got, unsigned* alt) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     got[i] = bk::e4m3x2_bf16x2(i);
     alt[i] = bk::e4m3x2_bf16x2_via_f16(i);
 }
+#endif
 
 // the word for i: byte k is the low byte of i plus 37 k, so every byte position sees all 256 values; the high byte of i
 // is the UE4M3 scale
@@ -34,6 +38,7 @@ __host__ __device__ unsigned e2m1_word(unsigned i) {
     return w;
 }
 
+#if BASALT_CUDA_CC != 75
 __global__ void e2m1(unsigned* got, unsigned* alt) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned s = i >> 8;
@@ -48,6 +53,16 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
         alt[4 * i + k] = d;
     }
 }
+#endif
+
+__global__ void kv4_decode(unsigned* got) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 v = bk::kv4_decode8(e2m1_word(i), i >> 8);
+    got[4 * i + 0] = v.x;
+    got[4 * i + 1] = v.y;
+    got[4 * i + 2] = v.z;
+    got[4 * i + 3] = v.w;
+}
 
 float e4m3f(unsigned b) {
     __nv_fp8_e4m3 v;
@@ -59,6 +74,8 @@ float e2m1f(unsigned n) {
     static const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     return (n & 8) ? -mag[n & 7] : mag[n & 7];
 }
+int fails = 0;
+#if BASALT_CUDA_CC != 75
 bool bf16_nan(unsigned h) { return (h & 0x7f80u) == 0x7f80u && (h & 0x7fu); }
 // the bf16 bits of v, which bf16 holds exactly
 unsigned bf16_of(float v) {
@@ -67,7 +84,6 @@ unsigned bf16_of(float v) {
     return u >> 16;
 }
 
-int fails = 0;
 // one half: the two routes' bits equal, and the host's value (a NaN only as a NaN)
 void check(const char* what, unsigned in, int half, unsigned got, unsigned alt, float want) {
     const unsigned g = (got >> (16 * half)) & 0xffffu, a = (alt >> (16 * half)) & 0xffffu;
@@ -77,6 +93,7 @@ void check(const char* what, unsigned in, int half, unsigned got, unsigned alt, 
                     bf16_of(want));
 }
 
+#endif
 }  // namespace
 
 int main() {
@@ -88,6 +105,7 @@ int main() {
         return 77;
     std::vector<unsigned> g(4 * kN), a(4 * kN);
 
+#if BASALT_CUDA_CC != 75
     e4m3<<<kN / 256, 256>>>(got, alt);
     if (cudaMemcpy(g.data(), got, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
         cudaMemcpy(a.data(), alt, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -111,9 +129,38 @@ int main() {
             for (int half = 0; half < 2; ++half)
                 check("e2m1x8 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(w >> (8 * k + 4 * half)) * sc);
     }
+#endif
 
+    kv4_decode<<<kN / 256, 256>>>(got);
+    if (const auto err = cudaGetLastError(); err != cudaSuccess) {
+        std::printf("FAIL: kv4_decode launch: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::printf("FAIL: kv4_decode kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    for (unsigned i = 0; i < kN; ++i) {
+        const float sc = e4m3f(i >> 8);
+        const unsigned w = e2m1_word(i);
+        for (int k = 0; k < 4; ++k)
+            for (int half = 0; half < 2; ++half) {
+                const unsigned gh = (g[4 * i + k] >> (16 * half)) & 0xffffu;
+                const float want = e2m1f(w >> (8 * k + 4 * half)) * sc;
+                const bool ok = want != want ? ((gh & 0x7c00u) == 0x7c00u && (gh & 0x03ffu) != 0)
+                                             : gh == __half_as_ushort(__float2half_rn(want));
+                if (!ok && fails++ < 8)
+                    std::printf("FAIL kv4_decode8 input 0x%x k %d half %d: got 0x%04x, host 0x%04x\n", i, k, half, gh,
+                                (unsigned) __half_as_ushort(__float2half_rn(want)));
+            }
+    }
+
+#if BASALT_CUDA_CC == 75
+    std::printf("kv4_decode8: %d failures\n", fails);
+#else
     std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
                 BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",
                 fails);
+#endif
     return fails ? 1 : 0;
 }

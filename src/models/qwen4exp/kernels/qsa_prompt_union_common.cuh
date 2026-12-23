@@ -84,8 +84,14 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     ::basalt::kernels::shared_copy::load<4>(dst, src);
 }
-__device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
-    ::basalt::kernels::shared_copy::load_zero<8>(dst, src, valid);
+template <int BYTES>
+__device__ __forceinline__ void cp_zfill(void* dst, const void* src, bool valid) {
+#if BASALT_CUDA_CC == 75
+    ::basalt::kernels::shared_copy::load_zero<BYTES>(dst, src, valid);
+#else
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
+                 ::"r"(saddr(dst)), "l"(src), "n"(BYTES), "r"(valid ? BYTES : 0));
+#endif
 }
 __device__ __forceinline__ void cp_commit() { ::basalt::kernels::shared_copy::commit(); }
 __device__ __forceinline__ void cp_wait0() { ::basalt::kernels::shared_copy::wait<0>(); }
