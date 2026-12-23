@@ -18,9 +18,7 @@ from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.media_file import Media, MediaFile, MediaManifest, ReadMedia, VideoRows, _unlink_quietly, trim_raw_keys, video_rows
 from serve.util.console import tagged
 
-# Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
-# Generous: a cold model load or a slow encode is not a hang. A silent encoder is killed and the next request
-# starts a fresh one.
+# Allow for cold starts and slow encodes. If the pipe times out, the next request starts a fresh encoder.
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
@@ -29,9 +27,7 @@ IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the e
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
 VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over all its groups (--video-max-tokens)
-# what Pillow decodes for a client: formats whose header gives the size that decoding will produce, and whose cost is
-# in proportion. Out: EPS (runs Ghostscript), ICO (the size checked is not the size decoded), JPEG 2000 (seconds of
-# work that stall the server).
+# Exclude EPS (runs Ghostscript), ICO (decoded size can differ from the header) and JPEG 2000 (slow decoding).
 PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "TGA", "PPM", "QOI")
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
 
@@ -49,10 +45,8 @@ def _enc_path(path) -> str:
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
-    """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
-    cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
-    lines to print once. The engine parses the flags by the model's own rules first and loads nothing. ValueError with the
-    engine's reason."""
+    """Run `basalt --gpu-plan` without loading weights. Return devices (CUDA_VISIBLE_DEVICES order, main first),
+    cards, mode, shares and log lines. Raise ValueError with the engine's reason if it rejects the flags."""
     text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
@@ -169,8 +163,7 @@ def _vision_dir(exe=None) -> Path:
 
 
 class Vision:
-    """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
-    cached by content hash."""
+    """Send ENC and ENCV requests to the resident encoder and cache embeddings by content hash."""
 
     mode = "cpu"
 
