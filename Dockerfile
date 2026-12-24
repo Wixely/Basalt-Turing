@@ -5,7 +5,7 @@
 # The GPU is only needed to run the image through NVIDIA Container Toolkit.
 #
 # The tree inside the image is a release archive's, with the venv already
-# installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
+# installed: bin/, serve/, tools/, data/, docs/ and .venv/ under one top directory. A
 # binary finds its install root as the directory above itself, and reads the
 # expert profiles from <install root>/data/profiles, execs the python of
 # <install root>/.venv for `basalt serve` and looks for the basalt-vision
@@ -43,6 +43,7 @@ COPY . /opt/basalt/
 # The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
 # same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
 RUN set -eu; \
+    chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES; \
     models="${BASALT_MODELS:-all}"; \
     set --; \
     case "${CMAKE_CUDA_ARCHITECTURES}" in \
@@ -58,7 +59,8 @@ RUN set -eu; \
         -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES}" \
         -DBASALT_MODELS="$models" "$@"; \
     UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
-        cmake --build build --parallel "$(nproc)"
+        cmake --build build --parallel "$(nproc)"; \
+    rm -rf docs/img docs/community docs/assets
 
 # ----------------------------------------------------------------- final stage
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
@@ -74,12 +76,13 @@ RUN apt-get update \
 WORKDIR /opt/basalt
 
 # The runtime tree: the binaries, the server and the tools it imports, the data/
-# the engine reads, the venv, and the licences.
+# the engine reads, the docs, the venv, and the licences.
 COPY --from=builder /opt/basalt/.venv            /opt/basalt/.venv
 COPY --from=builder /opt/basalt/bin              /opt/basalt/bin
 COPY --from=builder /opt/basalt/serve            /opt/basalt/serve
 COPY --from=builder /opt/basalt/tools            /opt/basalt/tools
 COPY --from=builder /opt/basalt/data             /opt/basalt/data
+COPY --from=builder /opt/basalt/docs             /opt/basalt/docs
 COPY --from=builder /opt/basalt/pyproject.toml \
                   /opt/basalt/uv.lock \
                   /opt/basalt/
@@ -107,6 +110,9 @@ ENV HOME=/data \
     PATH=/opt/basalt/bin:$PATH
 
 USER 1000:1000
+
+# Check the same import the server needs before it starts.
+RUN .venv/bin/python -c "import serve.doctor"
 
 # Serve the config from the /data mount, bound to 0.0.0.0 so a mapped port
 # reaches the server (loopback is the built-in default). Arguments given after
