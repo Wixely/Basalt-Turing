@@ -5,13 +5,14 @@ We developed and tested it on **one NVIDIA Quadro RTX 8000 48 GB**
 (Turing, compute capability 7.5, `sm_75`) under Linux x86-64.
 The binaries, build targets and model packs keep their Basalt names.
 
-**[Sandstone v0.1.0](docs/sandstone-v0.1.0.md) is an experimental
-source release.** Start with the [Linux quick start](#linux-quick-start).
-The upstream downloads below target other GPUs.
+**[Sandstone v0.4.0](https://github.com/Wixely/Basalt-Turing/releases/tag/sandstone-v0.4.0)**
+is a Turing prerelease based on Basalt 0.11.0. Choose a [Docker image](#docker)
+for Qwen3.8 or Qwen4, or [build from source](#linux-quick-start). Supply
+your own model pack. The upstream downloads below target other GPUs.
 
-The [updated Basalt web console](docs/console.md) supports text chat,
-request inspection and a built-in benchmark. The v0.1.0 tag ships the
-earlier dashboard.
+The [web console](docs/console.md) supports chat, configuration changes
+and benchmarking. The Requests monitor shows status and performance
+metrics and omits conversation content.
 
 [Linux quick start](#linux-quick-start) · [Quality settings](#quality-settings) ·
 [Text benchmarks](#text-generation) · [256K context](#256k-context) ·
@@ -283,21 +284,19 @@ Other checks show why task and resolution matter.
 
 ## Linux quick start
 
-This quick start installs the tagged Qwen3.8 build. For Qwen4, use the
-development branch and [build the experimental target](docs/sandstone-qwen4.md#reproduce-the-build)
-in a separate checkout.
+This quick start builds Qwen3.8. For Qwen4, follow the
+[Qwen4 build guide](docs/sandstone-qwen4.md#reproduce-the-build) in a
+separate checkout of the same tag. Both builds write `bin/basalt`.
 
 Use an x86-64 Linux host with a Quadro RTX 8000, a compatible NVIDIA
 driver, CUDA Toolkit 13.0, GCC 13, CMake 3.24 or newer, Ninja, Git and
-Python 3.12 with venv support. The model alone takes about 21.2 GB on
+uv. The model alone takes about 21.2 GB on
 disk. The download command uses the Hugging Face CLI (`hf`).
 
 ```sh
-git clone --branch sandstone-v0.1.0 --depth 1 https://github.com/Wixely/Basalt-Turing.git
+git clone --branch sandstone-v0.4.0 --depth 1 https://github.com/Wixely/Basalt-Turing.git
 cd Basalt-Turing
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
+uv sync --frozen
 hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt \
   --revision 10c9a90e0bf9e0809c37ae439c735647b835b74e --local-dir models
 MODEL="$PWD/models/Qwen3.8-27B-QUASAR-NVFP4.basalt"
@@ -366,6 +365,8 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 
 The [Sandstone container package](https://github.com/Wixely/Basalt-Turing/pkgs/container/basalt-turing)
 provides Linux x86-64 images for the RTX 8000 (Turing, `sm_75`).
+The tags below track the latest builds. For a reproducible installation,
+use the image digests in the [v0.4.0 release notes](https://github.com/Wixely/Basalt-Turing/releases/tag/sandstone-v0.4.0).
 
 ```sh
 docker pull ghcr.io/wixely/basalt-turing:qwen35
